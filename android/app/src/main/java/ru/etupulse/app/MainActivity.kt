@@ -56,8 +56,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onBackPressed() {
-        if (this::webView.isInitialized && webView.canGoBack()) {
-            webView.goBack()
+        if (this::webView.isInitialized) {
+            webView.evaluateJavascript("window.__etuHandleBack ? window.__etuHandleBack() : false") { result ->
+                if (result != "true") {
+                    if (webView.canGoBack()) {
+                        webView.goBack()
+                    } else {
+                        finish()
+                    }
+                }
+            }
         } else {
             super.onBackPressed()
         }

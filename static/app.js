@@ -572,8 +572,23 @@ async function logout() {
 
 // --- Sheets ---
 
+let savedScrollY = 0;
+
 function openSheet(title, renderFn, rightBtnHtml = "") {
   const backdrop = document.getElementById("sheet-backdrop");
+  const panel = document.getElementById("sheet-panel");
+  const wasOpen = !backdrop.classList.contains("hidden");
+  if (!wasOpen) {
+    savedScrollY = window.scrollY || window.pageYOffset || 0;
+    document.body.style.position = "fixed";
+    document.body.style.top = `-${savedScrollY}px`;
+    document.body.style.left = "0";
+    document.body.style.right = "0";
+    document.body.style.width = "100%";
+  }
+  panel.style.transition = "";
+  panel.style.transform = "";
+  backdrop.style.background = "";
   document.getElementById("sheet-title").textContent = title;
   document.getElementById("sheet-right-action").innerHTML = rightBtnHtml;
   const body = document.getElementById("sheet-body");
@@ -584,9 +599,30 @@ function openSheet(title, renderFn, rightBtnHtml = "") {
 }
 
 function closeSheet() {
+  const backdrop = document.getElementById("sheet-backdrop");
+  const panel = document.getElementById("sheet-panel");
+  if (backdrop.classList.contains("hidden")) return;
   document.body.classList.remove("sheet-open");
-  document.getElementById("sheet-backdrop").classList.add("hidden");
+  backdrop.classList.add("hidden");
+  panel.style.transition = "";
+  panel.style.transform = "";
+  backdrop.style.background = "";
+  document.body.style.position = "";
+  document.body.style.top = "";
+  document.body.style.left = "";
+  document.body.style.right = "";
+  document.body.style.width = "";
+  window.scrollTo(0, savedScrollY);
 }
+
+window.__etuHandleBack = function () {
+  const backdrop = document.getElementById("sheet-backdrop");
+  if (backdrop && !backdrop.classList.contains("hidden")) {
+    closeSheet();
+    return true;
+  }
+  return false;
+};
 
 function openLoginSheet() {
   openSheet("Вход через ETU ID", (body) => {
@@ -1872,10 +1908,12 @@ async function openGradebookSheet() {
     }
   }
   const gb = state.lkGradebook;
-  const years = gb.grades || [];
+  const years = (gb.grades || [])
+    .slice()
+    .sort((a, b) => (parseInt(b.name, 10) || 0) - (parseInt(a.name, 10) || 0));
   const tickets = gb.regradeTickets || [];
   const stats = computeGpa(years);
-  let selectedYearIdx = Math.max(0, years.length - 1);
+  let selectedYearIdx = 0;
 
   const body = document.getElementById("sheet-body");
   function draw() {
@@ -1892,10 +1930,15 @@ async function openGradebookSheet() {
           : ""
       }
       ${
-        years.length > 1
-          ? `<select class="select" id="gb-year-sel">
-              ${years.map((y, idx) => `<option value="${idx}" ${idx === selectedYearIdx ? "selected" : ""}>${esc(y.name)} учебный год</option>`).join("")}
-            </select>`
+        years.length > 0
+          ? `<div class="year-chips" id="gb-year-chips">
+              ${years
+                .map(
+                  (y, idx) =>
+                    `<button class="year-chip ${idx === selectedYearIdx ? "active" : ""}" type="button" data-yidx="${idx}">${esc(y.name)}</button>`
+                )
+                .join("")}
+            </div>`
           : ""
       }
       <div class="sheet-scroll-list">
@@ -1935,13 +1978,12 @@ async function openGradebookSheet() {
         }
       </div>
     `;
-    const sel = document.getElementById("gb-year-sel");
-    if (sel) {
-      sel.onchange = (e) => {
-        selectedYearIdx = Number(e.target.value);
+    body.querySelectorAll("[data-yidx]").forEach((btn) => {
+      btn.onclick = () => {
+        selectedYearIdx = Number(btn.dataset.yidx);
         draw();
       };
-    }
+    });
   }
   draw();
 }
@@ -2295,6 +2337,107 @@ function renderProfile(main) {
   };
 }
 
+function initSheetGestures() {
+  const backdrop = document.getElementById("sheet-backdrop");
+  const panel = document.getElementById("sheet-panel");
+  let startY = 0;
+  let startTime = 0;
+  let dragging = false;
+  let currentDy = 0;
+
+  backdrop.addEventListener(
+    "touchmove",
+    (e) => {
+      if (e.target === backdrop) {
+        e.preventDefault();
+      }
+    },
+    { passive: false }
+  );
+
+  panel.addEventListener(
+    "touchstart",
+    (e) => {
+      if (e.touches.length !== 1) return;
+      const onChrome = !!e.target.closest(".sheet-handle, .sheet-header");
+      const scrollList = panel.querySelector(".sheet-scroll-list");
+      const sheetBody = document.getElementById("sheet-body");
+      const activeScroll = scrollList || sheetBody;
+      const atTop = !activeScroll || activeScroll.scrollTop <= 1;
+
+      if (onChrome || atTop) {
+        startY = e.touches[0].clientY;
+        startTime = Date.now();
+        dragging = onChrome;
+        currentDy = 0;
+      } else {
+        dragging = false;
+        startY = 0;
+      }
+    },
+    { passive: true }
+  );
+
+  panel.addEventListener(
+    "touchmove",
+    (e) => {
+      if (!startY || e.touches.length !== 1) return;
+      const dy = e.touches[0].clientY - startY;
+      const onChrome = !!e.target.closest(".sheet-handle, .sheet-header");
+      const scrollList = panel.querySelector(".sheet-scroll-list");
+      const sheetBody = document.getElementById("sheet-body");
+      const activeScroll = scrollList || sheetBody;
+      const atTop = !activeScroll || activeScroll.scrollTop <= 1;
+
+      if (!dragging && dy > 8 && (onChrome || atTop)) {
+        dragging = true;
+        startY = e.touches[0].clientY;
+      }
+      if (!dragging) return;
+
+      if (dy > 0) {
+        e.preventDefault();
+        currentDy = dy;
+        panel.style.transition = "none";
+        panel.style.transform = `translateY(${dy}px)`;
+        const alpha = Math.max(0.08, 0.45 * (1 - Math.min(dy / 420, 1)));
+        backdrop.style.background = `rgba(0, 0, 0, ${alpha.toFixed(3)})`;
+      }
+    },
+    { passive: false }
+  );
+
+  function finishDrag() {
+    if (!dragging && currentDy <= 0) {
+      startY = 0;
+      return;
+    }
+    const dt = Date.now() - startTime;
+    const dy = currentDy;
+    dragging = false;
+    startY = 0;
+    currentDy = 0;
+
+    if (dy > 85 || (dy > 35 && dt < 220)) {
+      panel.style.transition = "transform 0.16s ease-out";
+      panel.style.transform = "translateY(100%)";
+      backdrop.style.background = "rgba(0, 0, 0, 0)";
+      setTimeout(() => closeSheet(), 160);
+    } else {
+      panel.style.transition = "transform 0.18s ease-out";
+      panel.style.transform = "translateY(0)";
+      backdrop.style.background = "";
+      setTimeout(() => {
+        panel.style.transition = "";
+        panel.style.transform = "";
+      }, 190);
+    }
+  }
+
+  panel.addEventListener("touchend", finishDrag, { passive: true });
+  panel.addEventListener("touchcancel", finishDrag, { passive: true });
+}
+
 // --- Boot ---
 document.querySelectorAll(".tab-btn").forEach((btn) => {
   btn.onclick = () => {
@@ -2306,5 +2449,6 @@ document.getElementById("sheet-cancel").onclick = () => closeSheet();
 document.getElementById("sheet-backdrop").onclick = (e) => {
   if (e.target.id === "sheet-backdrop") closeSheet();
 };
+initSheetGestures();
 
 bootstrap();
