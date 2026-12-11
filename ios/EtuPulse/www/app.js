@@ -1,0 +1,2229 @@
+const LS_GROUP = "etu_pwa_group";
+const LS_NOTES = "etu_pwa_notes";
+const LS_THEME = "etu_pwa_theme";
+const LS_CACHE = "etu_pwa_cache_";
+
+const state = {
+  tab: "today",
+  todayFilter: "today", // today | yesterday | week
+  scheduleMode: "lessons", // lessons | exams
+  scheduleDay: Math.min(etuWeekdayIndex(new Date()), 5),
+  scheduleWeekOffset: 0, // 0 = current week
+  scheduleShowAllWeeks: false,
+  statsScope: "personal", // personal | group
+
+  user: null,
+  lkConnected: false,
+  groupNumber: localStorage.getItem(LS_GROUP) || "4101",
+  semester: loadCache("semester", null),
+  faculties: loadCache("faculties", []),
+  scheduleDays: {},
+  exams: [],
+
+  weekLessons: [],
+  studentStats: [],
+  groupStats: null,
+  pacsRecords: [],
+  myGroupStudents: [],
+  leaderTransfers: [],
+  serverInfo: null,
+
+  lkGradebook: null,
+  lkHostel: null,
+  lkScholarships: null,
+
+  notes: loadJSON(LS_NOTES, {}),
+  theme: localStorage.getItem(LS_THEME) || "auto",
+  expandedStats: new Set(),
+  groupSearch: "",
+  showAllPacs: false,
+  loading: {
+    schedule: false,
+    attendance: false,
+    stats: false,
+    pacs: false,
+    lk: false,
+    login: false,
+  },
+  errors: {},
+};
+
+function loadJSON(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function loadCache(key, fallback) {
+  return loadJSON(LS_CACHE + key, fallback);
+}
+
+function saveCache(key, val) {
+  try {
+    localStorage.setItem(LS_CACHE + key, JSON.stringify(val));
+  } catch {}
+}
+
+function applyTheme(theme) {
+  state.theme = theme;
+  localStorage.setItem(LS_THEME, theme);
+  if (theme === "auto") {
+    document.documentElement.removeAttribute("data-theme");
+  } else {
+    document.documentElement.setAttribute("data-theme", theme);
+  }
+}
+
+function toast(msg, kind = "info") {
+  const root = document.getElementById("toast-root");
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  root.appendChild(el);
+  setTimeout(() => el.remove(), 3200);
+}
+
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function etuWeekdayIndex(d) {
+  // JS getDay(): 0=Sun..6=Sat -> 0=Mon..6=Sun
+  return (d.getDay() + 6) % 7;
+}
+
+function ymdLocal(d) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function formatTime(iso) {
+  if (!iso) return "--:--";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "--:--";
+  return d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+}
+
+function formatDateTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("ru-RU", {
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function formatDayHeading(ymd) {
+  const d = new Date(`${ymd}T12:00:00`);
+  const s = d.toLocaleDateString("ru-RU", { weekday: "long", day: "numeric", month: "long" });
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+function getWeekMeta(offset = 0) {
+  const now = new Date();
+  const monday = new Date(now);
+  monday.setDate(now.getDate() - etuWeekdayIndex(now) + offset * 7);
+  monday.setHours(0, 0, 0, 0);
+
+  const sunday = new Date(monday);
+  sunday.setDate(monday.getDate() + 6);
+
+  let parity = "1";
+  let weekNumber = 1;
+  if (state.semester && state.semester.startDate) {
+    const start = new Date(state.semester.startDate);
+    const startMon = new Date(start);
+    startMon.setDate(start.getDate() - etuWeekdayIndex(start));
+    startMon.setHours(0, 0, 0, 0);
+    const diffWeeks = Math.round((monday - startMon) / (7 * 86400000));
+    weekNumber = diffWeeks + 1;
+    parity = Math.abs(diffWeeks) % 2 === 0 ? "1" : "2";
+  }
+
+  const dates = [];
+  for (let i = 0; i < 6; i++) {
+    const d = new Date(monday);
+    d.setDate(monday.getDate() + i);
+    dates.push(d);
+  }
+
+  const m1 = monday.toLocaleDateString("ru-RU", { day: "numeric", month: "short" }).replace(".", "");
+  const m2 = sunday.toLocaleDateString("ru-RU", { day: "numeric", month: "short" }).replace(".", "");
+  return {
+    monday,
+    dates,
+    weekNumber,
+    parity,
+    rangeText: `${m1} – ${m2}`,
+  };
+}
+
+function currentWeekParity() {
+  return getWeekMeta(0).parity;
+}
+
+function isPermanentLeader() {
+  return state.user?.groups?.[0]?.UserGroup?.role === "leader";
+}
+
+function canMarkLesson(lesson) {
+  return lesson?.isGroupLeader === true || isPermanentLeader();
+}
+
+function isInstanceCounted(rep) {
+  if (!rep) return false;
+  const flags = [!!rep.groupLeaderReported, !!rep.teacherReported];
+  if (rep.accessReported !== undefined && rep.accessReported !== null) {
+    flags.push(!!rep.accessReported);
+  }
+  return flags.filter(Boolean).length / flags.length > 0.5;
+}
+
+function isLeaderOnlyMark(rep) {
+  return !!rep && !!rep.groupLeaderReported && !rep.teacherReported && !rep.accessReported;
+}
+
+function subjectMeta(rawType) {
+  const t = (rawType || "").trim();
+  const low = t.toLowerCase();
+  if (low === "лек" || low.includes("лекц")) {
+    return { cls: "type-lec", pill: "pill-blue", label: "Лекция" };
+  }
+  if (low === "пр" || low.includes("практ") || low.includes("семин")) {
+    return { cls: "type-pr", pill: "pill-green", label: "Практика" };
+  }
+  if (low === "лаб" || low.includes("лабор")) {
+    return { cls: "type-lab", pill: "pill-orange", label: "Лабораторная" };
+  }
+  if (low.includes("курс")) {
+    return { cls: "type-other", pill: "pill-purple", label: t };
+  }
+  return { cls: "type-other", pill: "pill-indigo", label: t || "Занятие" };
+}
+
+function userGroupNumber(u) {
+  const g = u?.groups?.[0];
+  return g?.name || g?.number || g?.title || null;
+}
+
+function fullName(u) {
+  if (!u) return "";
+  return [u.surname, u.name, u.midname].filter(Boolean).join(" ");
+}
+
+function shortName(u) {
+  if (!u) return "";
+  const n = u.name ? u.name[0] + "." : "";
+  const m = u.midname ? u.midname[0] + "." : "";
+  return [u.surname, n + m].filter(Boolean).join(" ");
+}
+
+function getNote(key) {
+  return state.notes[key] || {
+    attendedSelf: false,
+    answeredTeacher: false,
+    hasDebt: false,
+    comment: "",
+  };
+}
+
+function saveNote(key, note) {
+  const empty =
+    !note.attendedSelf &&
+    !note.answeredTeacher &&
+    !note.hasDebt &&
+    !(note.comment || "").trim();
+  if (empty) {
+    delete state.notes[key];
+  } else {
+    state.notes[key] = { ...note, updatedAt: new Date().toISOString() };
+  }
+  localStorage.setItem(LS_NOTES, JSON.stringify(state.notes));
+  render();
+}
+
+const __nativePending = new Map();
+let __nativeSeq = 0;
+
+function isNativeApp() {
+  return !!(window.EtuAndroid || (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.etuBridge));
+}
+
+window.__etuNativeResolveBase64 = function (id, status, base64Str) {
+  const entry = __nativePending.get(id);
+  if (!entry) return;
+  __nativePending.delete(id);
+  try {
+    const bin = atob(base64Str || "");
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const text = new TextDecoder("utf-8").decode(bytes);
+    const data = text ? JSON.parse(text) : {};
+    if (status >= 200 && status < 300) {
+      entry.resolve(data);
+    } else {
+      const err = new Error(data.error || `Ошибка ${status}`);
+      err.status = status;
+      entry.reject(err);
+    }
+  } catch (e) {
+    entry.reject(new Error("Ошибка обработки ответа приложения"));
+  }
+};
+
+async function apiFetch(url, opts = {}) {
+  if (isNativeApp()) {
+    const id = String(++__nativeSeq);
+    const method = (opts.method || "GET").toUpperCase();
+    const body = opts.body ? String(opts.body) : "";
+    return new Promise((resolve, reject) => {
+      __nativePending.set(id, { resolve, reject });
+      if (window.EtuAndroid) {
+        window.EtuAndroid.request(id, method, url, body);
+      } else {
+        window.webkit.messageHandlers.etuBridge.postMessage({ id, method, url, body });
+      }
+    });
+  }
+
+  const res = await fetch(url, {
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || `Ошибка ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+// --- Data Loading ---
+
+async function bootstrap() {
+  applyTheme(state.theme);
+  const cachedSched = loadCache(`sched_${state.groupNumber}`, null);
+  if (cachedSched && cachedSched.days) state.scheduleDays = cachedSched.days;
+  state.exams = loadCache(`exams_${state.groupNumber}`, []);
+  render();
+
+  await Promise.allSettled([
+    loadServerInfo(),
+    loadSemesterAndGroups(),
+    loadSchedule(state.groupNumber),
+    restoreUser(),
+  ]);
+  render();
+}
+
+async function loadServerInfo() {
+  try {
+    state.serverInfo = await apiFetch("/api/info");
+  } catch {}
+}
+
+async function loadSemesterAndGroups() {
+  try {
+    const [sem, facs] = await Promise.all([
+      apiFetch("/api/public/semester"),
+      apiFetch("/api/public/groups"),
+    ]);
+    state.semester = sem;
+    state.faculties = facs;
+    saveCache("semester", sem);
+    saveCache("faculties", facs);
+  } catch {}
+}
+
+async function loadSchedule(groupNum = state.groupNumber) {
+  state.loading.schedule = true;
+  state.errors.schedule = null;
+  render();
+  try {
+    const [schedObj, examObj] = await Promise.all([
+      apiFetch(`/api/public/schedule?group=${encodeURIComponent(groupNum)}`),
+      apiFetch(`/api/public/exam?group=${encodeURIComponent(groupNum)}`),
+    ]);
+    const payload = schedObj[groupNum] || Object.values(schedObj)[0] || { days: {} };
+    state.scheduleDays = payload.days || {};
+    state.exams = (examObj[groupNum] || Object.values(examObj)[0] || []).slice().sort((a, b) => {
+      return (a.timestamp || 9999999999) - (b.timestamp || 9999999999);
+    });
+    saveCache(`sched_${groupNum}`, payload);
+    saveCache(`exams_${groupNum}`, state.exams);
+  } catch (e) {
+    state.errors.schedule = e.message;
+  } finally {
+    state.loading.schedule = false;
+    render();
+  }
+}
+
+async function restoreUser() {
+  try {
+    const data = await apiFetch("/api/auth/me");
+    state.user = data.user || null;
+    state.lkConnected = !!data.lkConnected;
+    const grpNum = userGroupNumber(state.user);
+    if (grpNum && grpNum !== state.groupNumber) {
+      state.groupNumber = grpNum;
+      localStorage.setItem(LS_GROUP, grpNum);
+      loadSchedule(grpNum);
+    }
+    await loadAttendance();
+    if (state.lkConnected) {
+      loadLkData();
+    }
+  } catch (e) {
+    state.user = null;
+    state.lkConnected = false;
+  }
+}
+
+async function loadLkData(force = false) {
+  if (!state.user || !state.lkConnected) return;
+  if (!force && (state.lkGradebook || state.lkHostel)) return;
+  state.loading.lk = true;
+  render();
+  try {
+    const [gb, hs, sc] = await Promise.allSettled([
+      apiFetch("/api/lk/gradebook"),
+      apiFetch("/api/lk/hostel"),
+      apiFetch("/api/lk/scholarships"),
+    ]);
+    if (gb.status === "fulfilled") state.lkGradebook = gb.value;
+    if (hs.status === "fulfilled") state.lkHostel = hs.value;
+    if (sc.status === "fulfilled") state.lkScholarships = sc.value;
+    if (
+      gb.status === "rejected" &&
+      gb.reason?.status === 401 &&
+      hs.status === "rejected" &&
+      hs.reason?.status === 401
+    ) {
+      state.lkConnected = false;
+    }
+  } finally {
+    state.loading.lk = false;
+    render();
+  }
+}
+
+async function loadAttendance() {
+  if (!state.user) return;
+  state.loading.attendance = true;
+  state.errors.attendance = null;
+  render();
+  try {
+    const data = await apiFetch(`/api/attendance/check-in?date=${ymdLocal(new Date())}`);
+    state.weekLessons = (Array.isArray(data) ? data : []).sort(
+      (a, b) => new Date(a.start) - new Date(b.start)
+    );
+    if (isPermanentLeader()) {
+      await loadLeaderExtras();
+    }
+  } catch (e) {
+    if (e.status === 401) state.user = null;
+    state.errors.attendance = e.message;
+  } finally {
+    state.loading.attendance = false;
+    render();
+  }
+}
+
+async function loadLeaderExtras() {
+  try {
+    const [students, transfers] = await Promise.all([
+      apiFetch("/api/attendance/leader-group"),
+      apiFetch("/api/attendance/leader-transfers"),
+    ]);
+    state.myGroupStudents = (students || []).sort((a, b) => fullName(a).localeCompare(fullName(b), "ru"));
+    state.leaderTransfers = Array.isArray(transfers) ? transfers : [];
+  } catch {}
+}
+
+async function loadStats() {
+  if (!state.user) return;
+  state.loading.stats = true;
+  state.errors.stats = null;
+  render();
+  try {
+    const stats = await apiFetch("/api/attendance/stats/student");
+    state.studentStats = (Array.isArray(stats) ? stats : []).sort((a, b) =>
+      (a.title || "").localeCompare(b.title || "", "ru")
+    );
+    const gid = state.user?.groups?.[0]?.id;
+    if (isPermanentLeader() && gid) {
+      try {
+        state.groupStats = await apiFetch(`/api/attendance/stats/group/${gid}`);
+      } catch {}
+    }
+  } catch (e) {
+    state.errors.stats = e.message;
+  } finally {
+    state.loading.stats = false;
+    render();
+  }
+}
+
+async function loadPacs() {
+  if (!state.user) return;
+  state.loading.pacs = true;
+  state.errors.pacs = null;
+  render();
+  try {
+    const data = await apiFetch("/api/attendance/pacs");
+    state.pacsRecords = data.rows || [];
+  } catch (e) {
+    state.errors.pacs = e.message;
+  } finally {
+    state.loading.pacs = false;
+    render();
+  }
+}
+
+// --- Auth Actions ---
+
+async function submitLogin(email, password) {
+  state.loading.login = true;
+  state.errors.login = null;
+  render();
+  try {
+    const res = await apiFetch("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ email, password }),
+    });
+    state.user = res.user;
+    state.lkConnected = !!res.lkConnected;
+    closeSheet();
+    toast("Вы вошли через ETU ID", "success");
+    const grpNum = userGroupNumber(state.user);
+    if (grpNum) {
+      state.groupNumber = grpNum;
+      localStorage.setItem(LS_GROUP, grpNum);
+      await loadSchedule(grpNum);
+    }
+    await Promise.allSettled([loadAttendance(), loadStats(), loadPacs(), loadLkData(true)]);
+  } catch (e) {
+    state.errors.login = e.message;
+  } finally {
+    state.loading.login = false;
+    render();
+  }
+}
+
+async function submitCookieLogin(cookieVal) {
+  state.loading.login = true;
+  state.errors.login = null;
+  render();
+  try {
+    const res = await apiFetch("/api/auth/cookie", {
+      method: "POST",
+      body: JSON.stringify({ cookie: cookieVal }),
+    });
+    state.user = res.user;
+    state.lkConnected = !!res.lkConnected;
+    closeSheet();
+    toast("Вход выполнен", "success");
+    const grpNum = userGroupNumber(state.user);
+    if (grpNum) {
+      state.groupNumber = grpNum;
+      localStorage.setItem(LS_GROUP, grpNum);
+      await loadSchedule(grpNum);
+    }
+    await Promise.allSettled([loadAttendance(), loadStats(), loadPacs(), loadLkData(true)]);
+  } catch (e) {
+    state.errors.login = e.message;
+  } finally {
+    state.loading.login = false;
+    render();
+  }
+}
+
+async function logout() {
+  await apiFetch("/api/auth/logout", { method: "POST", body: "{}" }).catch(() => {});
+  state.user = null;
+  state.lkConnected = false;
+  state.lkGradebook = null;
+  state.lkHostel = null;
+  state.lkScholarships = null;
+  state.weekLessons = [];
+  state.studentStats = [];
+  state.groupStats = null;
+  state.pacsRecords = [];
+  state.myGroupStudents = [];
+  state.leaderTransfers = [];
+  toast("Вы вышли из аккаунта");
+  render();
+}
+
+// --- Sheets ---
+
+function openSheet(title, renderFn, rightBtnHtml = "") {
+  const backdrop = document.getElementById("sheet-backdrop");
+  document.getElementById("sheet-title").textContent = title;
+  document.getElementById("sheet-right-action").innerHTML = rightBtnHtml;
+  const body = document.getElementById("sheet-body");
+  body.innerHTML = "";
+  renderFn(body);
+  document.body.classList.add("sheet-open");
+  backdrop.classList.remove("hidden");
+}
+
+function closeSheet() {
+  document.body.classList.remove("sheet-open");
+  document.getElementById("sheet-backdrop").classList.add("hidden");
+}
+
+function openLoginSheet() {
+  openSheet("Вход через ETU ID", (body) => {
+    body.innerHTML = `
+      <div class="small muted">Используется официальный вход <b>id.etu.ru</b>. Пароль не сохраняется на сервере.</div>
+      <form id="etu-login-form" class="form-stack">
+        <input class="input" id="login-email" type="email" autocomplete="email" placeholder="Почта ETU ID (например, user@etu.ru)" required />
+        <input class="input" id="login-pass" type="password" autocomplete="current-password" placeholder="Пароль" required />
+        <div id="login-err-slot"></div>
+        <button class="btn btn-primary btn-full" type="submit" id="login-submit-btn">Войти через ETU ID</button>
+      </form>
+      <details style="margin-top:6px;">
+        <summary class="small muted" style="cursor:pointer;">Запасной способ: вход по cookie</summary>
+        <div class="form-stack" style="margin-top:8px;">
+          <input class="input" id="cookie-val-input" type="text" placeholder="Значение connect.digital-attendance" />
+          <button class="btn btn-soft btn-full" id="cookie-login-btn" type="button">Войти по cookie</button>
+        </div>
+      </details>
+    `;
+    document.getElementById("etu-login-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const email = document.getElementById("login-email").value.trim();
+      const pass = document.getElementById("login-pass").value;
+      const btn = document.getElementById("login-submit-btn");
+      btn.disabled = true;
+      btn.textContent = "Входим в ETU ID...";
+      await submitLogin(email, pass);
+      if (state.errors.login && document.getElementById("login-err-slot")) {
+        document.getElementById("login-err-slot").innerHTML = `<div class="error-box">${esc(state.errors.login)}</div>`;
+        btn.disabled = false;
+        btn.textContent = "Войти через ETU ID";
+      }
+    });
+    document.getElementById("cookie-login-btn").addEventListener("click", async () => {
+      const val = document.getElementById("cookie-val-input").value.trim();
+      await submitCookieLogin(val);
+      if (state.errors.login && document.getElementById("login-err-slot")) {
+        document.getElementById("login-err-slot").innerHTML = `<div class="error-box">${esc(state.errors.login)}</div>`;
+      }
+    });
+  });
+}
+
+function openNoteSheet(noteKey, title, subtitle) {
+  const note = { ...getNote(noteKey) };
+  openSheet(
+    "Отметка по паре",
+    (body) => {
+      body.innerHTML = `
+        <div>
+          <div style="font-weight:700;font-size:15px;">${esc(title)}</div>
+          ${subtitle ? `<div class="small muted" style="margin-top:2px;">${esc(subtitle)}</div>` : ""}
+        </div>
+        <div class="card" style="padding:2px 12px;">
+          <label class="toggle-row">
+            <span>✓ Был на паре</span>
+            <input class="switch-input" id="n-attended" type="checkbox" ${note.attendedSelf ? "checked" : ""} />
+          </label>
+          <label class="toggle-row">
+            <span>✋ Ответил преподавателю / сдал работу</span>
+            <input class="switch-input" id="n-answered" type="checkbox" ${note.answeredTeacher ? "checked" : ""} />
+          </label>
+          <label class="toggle-row">
+            <span>⚠️ Нужно досдать / долг</span>
+            <input class="switch-input" id="n-debt" type="checkbox" ${note.hasDebt ? "checked" : ""} />
+          </label>
+        </div>
+        <textarea class="textarea" id="n-comment" placeholder="Заметка к паре (что спросили, что подготовить к следующей...)">${esc(note.comment || "")}</textarea>
+        <button class="btn btn-danger btn-full" id="n-clear" type="button">Очистить отметки</button>
+      `;
+      document.getElementById("n-clear").onclick = () => {
+        saveNote(noteKey, { attendedSelf: false, answeredTeacher: false, hasDebt: false, comment: "" });
+        closeSheet();
+        toast("Отметка очищена");
+      };
+    },
+    `<button class="sheet-text-btn" id="n-save" type="button" style="font-weight:700;">Сохранить</button>`
+  );
+  document.getElementById("n-save").onclick = () => {
+    saveNote(noteKey, {
+      attendedSelf: document.getElementById("n-attended").checked,
+      answeredTeacher: document.getElementById("n-answered").checked,
+      hasDebt: document.getElementById("n-debt").checked,
+      comment: document.getElementById("n-comment").value,
+    });
+    closeSheet();
+    toast("Сохранено", "success");
+  };
+}
+
+async function openLeaderMarkSheet(lesson, readOnly = false) {
+  let students = [];
+  let hasHints = false;
+  let search = "";
+
+  openSheet(
+    lesson.lesson?.title || (readOnly ? "Отметки группы" : "Отметка группы"),
+    (body) => {
+      body.innerHTML = `<div class="center muted" style="padding:24px;">Загружаем список группы...</div>`;
+    },
+    readOnly ? "" : `<button class="sheet-text-btn" id="lm-save" type="button" style="font-weight:700;" disabled>Сохранить</button>`
+  );
+
+  try {
+    const gid = state.user?.groups?.[0]?.id || "";
+    const resp = await apiFetch(
+      `/api/attendance/leader/${encodeURIComponent(lesson.id)}?groupId=${encodeURIComponent(gid)}`
+    );
+    students = (resp.users || []).slice().sort((a, b) => fullName(a.user).localeCompare(fullName(b.user), "ru"));
+    hasHints = !!resp.hasHints || students.some((s) => s.teacherReported || s.accessReported);
+  } catch (e) {
+    document.getElementById("sheet-body").innerHTML = `<div class="error-box">${esc(e.message)}</div>`;
+    return;
+  }
+
+  if (!readOnly) {
+    const saveBtn = document.getElementById("lm-save");
+    saveBtn.disabled = false;
+    saveBtn.onclick = async () => {
+      saveBtn.disabled = true;
+      try {
+        await apiFetch(`/api/attendance/leader/${encodeURIComponent(lesson.id)}`, {
+          method: "POST",
+          body: JSON.stringify({
+            users: students.map((s) => ({
+              user: { id: s.user.id },
+              groupLeaderReported: !!s.groupLeaderReported,
+            })),
+          }),
+        });
+        closeSheet();
+        toast("Посещаемость группы сохранена", "success");
+        await loadAttendance();
+      } catch (e) {
+        toast(e.message, "error");
+        saveBtn.disabled = false;
+      }
+    };
+  }
+
+  const body = document.getElementById("sheet-body");
+  body.innerHTML = `
+    ${
+      readOnly
+        ? `<div class="pill pill-gray" style="align-self:flex-start;">🔒 Срок отметки истёк — только просмотр</div>`
+        : ""
+    }
+    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+      <span class="small muted" id="lm-count" style="font-weight:700;"></span>
+      <span class="spacer"></span>
+      ${
+        readOnly
+          ? ""
+          : `${hasHints ? `<button class="btn btn-soft btn-sm" id="lm-hints" type="button" title="Выделить тех, кого отметил преподаватель или СКУД">П / СКУД</button>` : ""}
+             <button class="btn btn-soft btn-sm" id="lm-all" type="button">Все</button>
+             <button class="btn btn-soft btn-sm" id="lm-none" type="button">Сброс</button>`
+      }
+    </div>
+    <input class="input" id="lm-search" type="search" placeholder="Поиск по фамилии" value="" />
+    ${hasHints ? `<div class="small muted">Подсказки справа: <b>П</b> — преподаватель, <b>Т</b> — турникет СКУД</div>` : ""}
+    <div id="lm-rows" class="sheet-scroll-list"></div>
+  `;
+
+  function renderRows() {
+    const count = students.filter((s) => s.groupLeaderReported).length;
+    document.getElementById("lm-count").textContent = `Отмечено: ${count} из ${students.length}`;
+    const q = search.trim().toLowerCase();
+    const visible = students
+      .map((s, idx) => ({ s, idx }))
+      .filter(({ s }) => !q || fullName(s.user).toLowerCase().includes(q));
+
+    const rowsEl = document.getElementById("lm-rows");
+    rowsEl.innerHTML = visible
+      .map(
+        ({ s, idx }) => `
+        <div class="check-row ${s.groupLeaderReported ? "checked" : ""}" data-idx="${idx}" style="${readOnly ? "cursor:default;" : ""}">
+          <div class="check-circle">${s.groupLeaderReported ? "✓" : ""}</div>
+          <span style="flex:1;min-width:0;">${esc(fullName(s.user))}</span>
+          ${
+            hasHints
+              ? `<span class="mini-dots">
+                  <span class="mini-dot ${s.teacherReported ? "on-green" : ""}">П</span>
+                  <span class="mini-dot ${s.accessReported ? "on-purple" : ""}">Т</span>
+                </span>`
+              : ""
+          }
+        </div>
+      `
+      )
+      .join("");
+
+    if (!readOnly) {
+      rowsEl.querySelectorAll(".check-row").forEach((row) => {
+        row.onclick = () => {
+          const idx = Number(row.dataset.idx);
+          students[idx].groupLeaderReported = !students[idx].groupLeaderReported;
+          renderRows();
+        };
+      });
+    }
+  }
+
+  document.getElementById("lm-search").oninput = (e) => {
+    search = e.target.value;
+    renderRows();
+  };
+  if (!readOnly) {
+    if (document.getElementById("lm-hints")) {
+      document.getElementById("lm-hints").onclick = () => {
+        let matched = 0;
+        students.forEach((s) => {
+          if (s.teacherReported || s.accessReported) {
+            s.groupLeaderReported = true;
+            matched++;
+          }
+        });
+        renderRows();
+        toast(`Выделено по П/СКУД: ${matched}`);
+      };
+    }
+    document.getElementById("lm-all").onclick = () => {
+      students.forEach((s) => (s.groupLeaderReported = true));
+      renderRows();
+    };
+    document.getElementById("lm-none").onclick = () => {
+      students.forEach((s) => (s.groupLeaderReported = false));
+      renderRows();
+    };
+  }
+  renderRows();
+}
+
+async function openTransferLeaderSheet() {
+  if (!state.myGroupStudents.length) {
+    await loadLeaderExtras();
+  }
+  const today = ymdLocal(new Date());
+  openSheet("Передача прав старосты", (body) => {
+    const active = state.leaderTransfers[0];
+    body.innerHTML = `
+      ${
+        active
+          ? `<div class="card">
+              <div class="small muted">Текущий временный староста</div>
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-top:6px;">
+                <b>${esc(fullName(active.user))}</b>
+                <button class="btn btn-danger btn-sm" id="tl-revoke" type="button">Забрать</button>
+              </div>
+            </div>`
+          : ""
+      }
+      <form id="tl-form" class="form-stack">
+        <label class="small muted">Одногруппник</label>
+        <select class="select" id="tl-student" required>
+          <option value="">Выберите студента</option>
+          ${state.myGroupStudents
+            .map((u) => `<option value="${u.id}">${esc(fullName(u))}</option>`)
+            .join("")}
+        </select>
+        <label class="small muted">С даты</label>
+        <input class="input" id="tl-start" type="date" value="${today}" required />
+        <label class="small muted">По дату</label>
+        <input class="input" id="tl-end" type="date" value="${today}" required />
+        <button class="btn btn-indigo btn-full" id="tl-submit" type="submit">Передать права</button>
+      </form>
+    `;
+    const revokeBtn = document.getElementById("tl-revoke");
+    if (revokeBtn) {
+      revokeBtn.onclick = async () => {
+        revokeBtn.disabled = true;
+        try {
+          await apiFetch("/api/attendance/leader-transfers", { method: "DELETE" });
+          state.leaderTransfers = [];
+          closeSheet();
+          toast("Права старосты возвращены", "success");
+          render();
+        } catch (e) {
+          toast(e.message, "error");
+          revokeBtn.disabled = false;
+        }
+      };
+    }
+    document.getElementById("tl-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const userId = Number(document.getElementById("tl-student").value);
+      const startDate = document.getElementById("tl-start").value;
+      const endDate = document.getElementById("tl-end").value;
+      const btn = document.getElementById("tl-submit");
+      btn.disabled = true;
+      try {
+        const updated = await apiFetch("/api/attendance/leader-transfers", {
+          method: "POST",
+          body: JSON.stringify({ userId, startDate, endDate }),
+        });
+        state.leaderTransfers = Array.isArray(updated) ? updated : [];
+        closeSheet();
+        toast("Права старосты переданы", "success");
+        render();
+      } catch (err) {
+        toast(err.message, "error");
+        btn.disabled = false;
+      }
+    };
+  });
+}
+
+function openGroupPickerSheet() {
+  let query = "";
+  openSheet("Выбор группы", (body) => {
+    body.innerHTML = `
+      <input class="input" id="gp-search" type="search" placeholder="Номер группы (например, 4101)" value="" />
+      <div id="gp-list" class="sheet-scroll-list"></div>
+    `;
+
+    function drawList() {
+      const q = query.trim().toLowerCase();
+      const blocks = [];
+      for (const fac of state.faculties || []) {
+        const map = new Map();
+        for (const dep of fac.departments || []) {
+          for (const g of dep.groups || []) {
+            if (!q || g.number.toLowerCase().includes(q) || fac.title.toLowerCase().includes(q)) {
+              if (!map.has(g.number)) map.set(g.number, g);
+            }
+          }
+        }
+        const groups = Array.from(map.values()).sort((a, b) => a.number.localeCompare(b.number));
+        if (groups.length) blocks.push({ title: fac.title, groups });
+      }
+      const listEl = document.getElementById("gp-list");
+      listEl.innerHTML = !blocks.length
+        ? `<div class="center muted" style="padding:20px;">Группы не найдены</div>`
+        : blocks
+            .map(
+              (b) => `
+              <div class="small muted" style="font-weight:700;margin:8px 0 4px;">${esc(b.title)}</div>
+              <div class="card" style="padding:2px 12px;">
+                ${b.groups
+                  .map(
+                    (g) => `
+                  <div class="list-item gp-item" data-num="${esc(g.number)}" style="cursor:pointer;">
+                    <div>
+                      <b>${esc(g.number)}</b>
+                      ${g.course ? `<span class="small muted" style="margin-left:6px;">${g.course} курс</span>` : ""}
+                    </div>
+                    <span>${g.number === state.groupNumber ? "✓" : ""}</span>
+                  </div>
+                `
+                  )
+                  .join("")}
+              </div>
+            `
+            )
+            .join("");
+
+      listEl.querySelectorAll(".gp-item").forEach((el) => {
+        el.onclick = async () => {
+          state.groupNumber = el.dataset.num;
+          localStorage.setItem(LS_GROUP, state.groupNumber);
+          closeSheet();
+          await loadSchedule(state.groupNumber);
+          toast(`Выбрана группа ${state.groupNumber}`);
+        };
+      });
+    }
+
+    document.getElementById("gp-search").oninput = (e) => {
+      query = e.target.value;
+      drawList();
+    };
+    drawList();
+  });
+}
+
+// --- Rendering ---
+
+function render() {
+  document.querySelectorAll(".tab-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === state.tab);
+  });
+
+  const titleEl = document.getElementById("header-title");
+  const subEl = document.getElementById("header-subtitle");
+  const actionsEl = document.getElementById("header-actions");
+  const main = document.getElementById("main-content");
+
+  if (state.tab === "today") {
+    titleEl.textContent = "ЛЭТИ Пульс";
+    subEl.textContent = state.user ? `${shortName(state.user)} • гр. ${state.groupNumber}` : `Гр. ${state.groupNumber} • гость`;
+    actionsEl.innerHTML = state.user
+      ? `<button class="btn btn-soft btn-sm" id="hdr-refresh">Обновить</button>`
+      : `<button class="btn btn-primary btn-sm" id="hdr-login">Войти</button>`;
+    if (document.getElementById("hdr-refresh")) document.getElementById("hdr-refresh").onclick = () => loadAttendance();
+    if (document.getElementById("hdr-login")) document.getElementById("hdr-login").onclick = () => openLoginSheet();
+    renderToday(main);
+  } else if (state.tab === "schedule") {
+    const wm = getWeekMeta(state.scheduleWeekOffset);
+    titleEl.textContent = "Расписание";
+    subEl.textContent = `Неделя ${wm.weekNumber} (${wm.parity}-я) • гр. ${state.groupNumber}`;
+    actionsEl.innerHTML = `<button class="btn btn-soft btn-sm" id="hdr-grp">Гр. ${esc(state.groupNumber)} ▾</button>`;
+    document.getElementById("hdr-grp").onclick = () => openGroupPickerSheet();
+    renderSchedule(main);
+  } else if (state.tab === "stats") {
+    titleEl.textContent = "Статистика";
+    subEl.textContent = state.user ? "Посещаемость за семестр" : "Требуется вход";
+    actionsEl.innerHTML = state.user
+      ? `<button class="btn btn-soft btn-sm" id="hdr-stats-ref">Обновить</button>`
+      : "";
+    if (document.getElementById("hdr-stats-ref")) document.getElementById("hdr-stats-ref").onclick = () => loadStats();
+    renderStats(main);
+  } else {
+    titleEl.textContent = "Профиль";
+    subEl.textContent = state.user ? fullName(state.user) : "Настройки и СКУД";
+    actionsEl.innerHTML = "";
+    renderProfile(main);
+  }
+}
+
+function renderToday(main) {
+  const seg = `
+    <div class="segmented">
+      ${[
+        ["today", "Сегодня"],
+        ["yesterday", "Вчера"],
+        ["week", "Неделя"],
+      ]
+        .map(
+          ([k, label]) =>
+            `<button class="seg-btn ${state.todayFilter === k ? "active" : ""}" data-tf="${k}">${label}</button>`
+        )
+        .join("")}
+    </div>
+  `;
+
+  if (!state.user) {
+    const todayIdx = etuWeekdayIndex(new Date());
+    const targetIdx = state.todayFilter === "yesterday" ? String((todayIdx + 6) % 7) : String(todayIdx);
+    const parity = currentWeekParity();
+    const lessons = (state.scheduleDays[targetIdx]?.lessons || []).filter(
+      (l) => !l.week || l.week === parity || l.week === "0"
+    );
+
+    main.innerHTML = `
+      ${seg}
+      <div class="card">
+        <div style="font-weight:700;font-size:16px;">Войдите через ETU ID</div>
+        <p class="small muted" style="margin:6px 0 12px;">
+          Откроются официальные отметки от преподавателя и старосты, статистика, проходы СКУД и журнал старосты.
+        </p>
+        <button class="btn btn-primary btn-full" id="t-login-btn">Войти через ETU ID</button>
+      </div>
+      <div class="section-label">${state.todayFilter === "yesterday" ? "Расписание на вчера" : "Расписание на сегодня"} (гр. ${esc(state.groupNumber)})</div>
+      ${
+        lessons.length
+          ? lessons.map((l) => publicLessonCardHtml(l, targetIdx)).join("")
+          : `<div class="card center muted">Пар по расписанию нет</div>`
+      }
+    `;
+    bindTodayCommon(main);
+    document.getElementById("t-login-btn").onclick = () => openLoginSheet();
+    return;
+  }
+
+  const now = Date.now();
+  const todayYmd = ymdLocal(new Date());
+  const yestDate = new Date();
+  yestDate.setDate(yestDate.getDate() - 1);
+  const yestYmd = ymdLocal(yestDate);
+
+  let bodyHtml = "";
+  if (state.loading.attendance && !state.weekLessons.length) {
+    bodyHtml = `<div class="card center muted">Загружаем пары и отметки...</div>`;
+  } else if (state.todayFilter === "today") {
+    const todayItems = state.weekLessons.filter((l) => ymdLocal(new Date(l.start)) === todayYmd);
+    const current = todayItems.filter((l) => now >= new Date(l.start).getTime() && now <= new Date(l.end).getTime());
+    const rest = todayItems.filter((l) => !current.includes(l));
+    if (current.length) {
+      bodyHtml += `<div class="section-label">🟢 Сейчас идёт</div>` + current.map((l) => attendanceCardHtml(l, true)).join("");
+    }
+    if (rest.length) {
+      bodyHtml += `<div class="section-label">Занятия сегодня</div>` + rest.map((l) => attendanceCardHtml(l, false)).join("");
+    }
+    if (!todayItems.length) {
+      bodyHtml += `<div class="card center muted">Сегодня занятий нет</div>`;
+    }
+  } else if (state.todayFilter === "yesterday") {
+    const items = state.weekLessons.filter((l) => ymdLocal(new Date(l.start)) === yestYmd);
+    bodyHtml = items.length
+      ? `<div class="section-label">Занятия вчера</div>` + items.map((l) => attendanceCardHtml(l, false)).join("")
+      : `<div class="card center muted">Вчера занятий не было</div>`;
+  } else {
+    const groups = {};
+    for (const l of state.weekLessons) {
+      const k = ymdLocal(new Date(l.start));
+      if (!groups[k]) groups[k] = [];
+      groups[k].push(l);
+    }
+    const keys = Object.keys(groups).sort();
+    const weekNote = isPermanentLeader()
+      ? `<div class="card small muted">ℹ️ На отметку посещаемости даются сутки. Для прошедших пар доступен только просмотр.</div>`
+      : "";
+    bodyHtml = keys.length
+      ? weekNote +
+        keys
+          .map(
+            (k) =>
+              `<div class="section-label">${esc(formatDayHeading(k))}</div>` +
+              groups[k].map((l) => attendanceCardHtml(l, now >= new Date(l.start).getTime() && now <= new Date(l.end).getTime())).join("")
+          )
+          .join("")
+      : `<div class="card center muted">На этой неделе пар нет</div>`;
+  }
+
+  const leaderHtml = isPermanentLeader()
+    ? `<div class="card leader-banner">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <b>👑 Режим старосты</b>
+          <button class="btn btn-indigo btn-sm" id="t-transfer-btn" type="button">Передать права</button>
+        </div>
+        ${
+          state.leaderTransfers[0]
+            ? `<div class="small muted">Временный староста: <b>${esc(shortName(state.leaderTransfers[0].user))}</b></div>`
+            : ""
+        }
+      </div>`
+    : "";
+
+  main.innerHTML = `
+    ${seg}
+    ${leaderHtml}
+    ${state.errors.attendance ? `<div class="error-box">${esc(state.errors.attendance)}</div>` : ""}
+    ${bodyHtml}
+  `;
+  bindTodayCommon(main);
+  if (document.getElementById("t-transfer-btn")) {
+    document.getElementById("t-transfer-btn").onclick = () => openTransferLeaderSheet();
+  }
+  main.querySelectorAll("[data-mark-id]").forEach((btn) => {
+    btn.onclick = () => {
+      const lesson = state.weekLessons.find((x) => String(x.id) === btn.dataset.markId);
+      if (lesson) openLeaderMarkSheet(lesson, btn.dataset.readonly === "1");
+    };
+  });
+}
+
+function getCheckInWindowState(lesson, now = Date.now()) {
+  const startMs = lesson.checkInStart ? new Date(lesson.checkInStart).getTime() : null;
+  const deadlineMs = lesson.checkInDeadline ? new Date(lesson.checkInDeadline).getTime() : null;
+  if (startMs && now < startMs) {
+    return { state: "future", startMs, deadlineMs, minsLeft: null };
+  }
+  if (deadlineMs && now > deadlineMs) {
+    return { state: "expired", startMs, deadlineMs, minsLeft: 0 };
+  }
+  const minsLeft = deadlineMs ? Math.max(0, Math.round((deadlineMs - now) / 60000)) : null;
+  return { state: "open", startMs, deadlineMs, minsLeft };
+}
+
+function bindTodayCommon(main) {
+  main.querySelectorAll("[data-tf]").forEach((b) => {
+    b.onclick = () => {
+      state.todayFilter = b.dataset.tf;
+      render();
+    };
+  });
+  bindNoteButtons(main);
+}
+
+function bindNoteButtons(container) {
+  container.querySelectorAll("[data-note-key]").forEach((btn) => {
+    btn.onclick = () => {
+      openNoteSheet(btn.dataset.noteKey, btn.dataset.noteTitle || "Занятие", btn.dataset.noteSub || "");
+    };
+  });
+}
+
+function attendanceCardHtml(l, isCurrent) {
+  const noteKey = `inst|${l.id}`;
+  const note = getNote(noteKey);
+  const now = Date.now();
+  let statusPill = `<span class="pill pill-indigo">🕒 Ожидается</span>`;
+  if (l.teacherReported) {
+    statusPill = `<span class="pill pill-green">✓ Отмечен преподавателем</span>`;
+  } else if (l.groupLeaderReported) {
+    statusPill = `<span class="pill pill-blue">✓ Отмечен старостой</span>`;
+  } else if (l.checkInStart && now > new Date(l.checkInStart).getTime()) {
+    statusPill = `<span class="pill pill-gray">— Не отмечен</span>`;
+  }
+
+  const teachers = (l.teachers || []).map(shortName).filter(Boolean).join(", ");
+  const st = formatTime(l.start);
+  const en = formatTime(l.end);
+  const canMark = canMarkLesson(l);
+  const win = canMark ? getCheckInWindowState(l, now) : null;
+  const sm = subjectMeta(l.lesson?.subjectType);
+
+  let deadlinePill = "";
+  let leaderActionHtml = "";
+  if (canMark && win) {
+    if (win.state === "open") {
+      if (win.minsLeft !== null) {
+        if (win.minsLeft <= 90) {
+          deadlinePill = `<span class="pill pill-orange">⏳ Осталось ${win.minsLeft} мин</span>`;
+        } else {
+          deadlinePill = `<span class="pill pill-gray">⏳ Осталось ${Math.floor(win.minsLeft / 60)} ч</span>`;
+        }
+      }
+      leaderActionHtml = `<button class="btn btn-indigo btn-full" style="margin-top:10px;" data-mark-id="${esc(l.id)}" data-readonly="0" type="button">👥 Отметить группу</button>`;
+    } else if (win.state === "expired") {
+      deadlinePill = `<span class="pill pill-gray">🔒 Срок отметки истёк</span>`;
+      leaderActionHtml = `<button class="btn btn-soft btn-full" style="margin-top:10px;" data-mark-id="${esc(l.id)}" data-readonly="1" type="button">👁 Посмотреть отметки группы</button>`;
+    } else {
+      deadlinePill = `<span class="pill pill-indigo">🕒 Отметка с ${esc(formatTime(l.checkInStart))}</span>`;
+    }
+  }
+
+  return `
+    <div class="card ${sm.cls} ${isCurrent ? "current-lesson" : ""}">
+      <div class="lesson-row">
+        <div class="time-col">
+          <div class="time-start">${st}</div>
+          <div class="time-end">${en}</div>
+        </div>
+        <div class="lesson-main">
+          <div class="meta-row">
+            ${l.lesson?.subjectType ? `<span class="pill ${sm.pill}">${esc(sm.label)}</span>` : ""}
+            ${l.isDistant ? `<span class="pill pill-purple">🌐 Дистант</span>` : l.room ? `<span class="small muted">ауд. ${esc(l.room)}</span>` : ""}
+          </div>
+          <div class="lesson-title">${esc(l.lesson?.title || "Занятие")}</div>
+          ${teachers ? `<div class="lesson-sub">${esc(teachers)}</div>` : ""}
+        </div>
+      </div>
+      <div class="lesson-footer">
+        ${statusPill}
+        ${deadlinePill}
+        ${note.answeredTeacher ? `<span class="pill pill-green">✋ Ответил</span>` : ""}
+        ${note.hasDebt ? `<span class="pill pill-orange">⚠️ Долг</span>` : ""}
+        <span class="spacer"></span>
+        <button class="icon-btn" type="button" data-note-key="${esc(noteKey)}" data-note-title="${esc(l.lesson?.title || "")}" data-note-sub="${esc(st + "–" + en + (teachers ? " • " + teachers : ""))}">
+          ${note.comment || note.answeredTeacher || note.hasDebt || note.attendedSelf ? "📝" : "✏️"}
+        </button>
+      </div>
+      ${note.comment?.trim() ? `<div class="note-preview">${esc(note.comment)}</div>` : ""}
+      ${leaderActionHtml}
+    </div>
+  `;
+}
+
+function publicLessonCardHtml(l, dayIdx) {
+  const noteKey = `pub|${dayIdx}|${l.start_time}|${l.name}|${l.subjectType || ""}`;
+  const note = getNote(noteKey);
+  const teachers = [l.teacher, l.second_teacher].filter(Boolean).join(", ");
+  const sm = subjectMeta(l.subjectType);
+
+  return `
+    <div class="card ${sm.cls}">
+      <div class="lesson-row">
+        <div class="time-col">
+          <div class="time-start">${esc(l.start_time)}</div>
+          <div class="time-end">${esc(l.end_time)}</div>
+        </div>
+        <div class="lesson-main">
+          <div class="meta-row">
+            ${l.subjectType ? `<span class="pill ${sm.pill}">${esc(sm.label)}</span>` : ""}
+            ${l.week === "1" || l.week === "2" ? `<span class="small muted">${esc(l.week)} нед.</span>` : ""}
+            ${l.room ? `<span class="small muted">ауд. ${esc(l.room)}</span>` : ""}
+          </div>
+          <div class="lesson-title">${esc(l.name)}</div>
+          ${teachers ? `<div class="lesson-sub">${esc(teachers)}</div>` : ""}
+          ${l.comment ? `<div class="small muted" style="margin-top:4px;">${esc(l.comment)}</div>` : ""}
+        </div>
+      </div>
+      <div class="lesson-footer">
+        ${l.url ? `<a class="pill pill-purple" href="${esc(l.url)}" target="_blank" rel="noopener" style="text-decoration:none;">🔗 Подключиться</a>` : ""}
+        ${note.answeredTeacher ? `<span class="pill pill-green">✋ Ответил</span>` : ""}
+        ${note.hasDebt ? `<span class="pill pill-orange">⚠️ Долг</span>` : ""}
+        <span class="spacer"></span>
+        <button class="icon-btn" type="button" data-note-key="${esc(noteKey)}" data-note-title="${esc(l.name)}" data-note-sub="${esc(l.start_time + "–" + l.end_time + (teachers ? " • " + teachers : ""))}">
+          ${note.comment || note.answeredTeacher || note.hasDebt || note.attendedSelf ? "📝" : "✏️"}
+        </button>
+      </div>
+      ${note.comment?.trim() ? `<div class="note-preview">${esc(note.comment)}</div>` : ""}
+    </div>
+  `;
+}
+
+function renderSchedule(main) {
+  const modeSeg = `
+    <div class="segmented">
+      <button class="seg-btn ${state.scheduleMode === "lessons" ? "active" : ""}" data-sm="lessons">Пары</button>
+      <button class="seg-btn ${state.scheduleMode === "exams" ? "active" : ""}" data-sm="exams">Экзамены (${state.exams.length})</button>
+    </div>
+  `;
+
+  if (state.scheduleMode === "exams") {
+    const nowDay = new Date();
+    nowDay.setHours(0, 0, 0, 0);
+    main.innerHTML = `
+      ${modeSeg}
+      ${
+        !state.exams.length
+          ? `<div class="card center muted">Расписание экзаменов для группы ${esc(state.groupNumber)} пока не опубликовано.</div>`
+          : state.exams
+              .map((ex) => {
+                const teachers = [ex.teacher, ex.secondTeacher].filter(Boolean).join(", ");
+                let badge = "";
+                if (ex.timestamp) {
+                  const d = new Date(ex.timestamp * 1000);
+                  d.setHours(0, 0, 0, 0);
+                  const diff = Math.round((d - nowDay) / 86400000);
+                  const label = diff === 0 ? "Сегодня" : diff === 1 ? "Завтра" : diff > 1 ? `Через ${diff} дн.` : "Прошёл";
+                  badge = `<span class="pill pill-blue">${label}</span>`;
+                }
+                return `
+                  <div class="card">
+                    <div class="meta-row">
+                      <b style="color:var(--blue);font-size:14px;">${esc(ex.date || "")}</b>
+                      ${ex.start_time ? `<span class="small muted">в ${esc(ex.start_time)}</span>` : ""}
+                      <span class="spacer"></span>
+                      ${badge}
+                    </div>
+                    <div class="lesson-title">${esc(ex.name)}</div>
+                    <div class="meta-row" style="margin-top:6px;margin-bottom:0;">
+                      ${teachers ? `<span class="small muted">${esc(teachers)}</span>` : ""}
+                      <span class="spacer"></span>
+                      ${ex.room ? `<span class="small muted">ауд. ${esc(ex.room)}</span>` : ""}
+                    </div>
+                  </div>
+                `;
+              })
+              .join("")
+      }
+    `;
+    main.querySelectorAll("[data-sm]").forEach((b) => {
+      b.onclick = () => {
+        state.scheduleMode = b.dataset.sm;
+        render();
+      };
+    });
+    return;
+  }
+
+  const wm = getWeekMeta(state.scheduleWeekOffset);
+  const activeWeek = state.scheduleShowAllWeeks ? "all" : wm.parity;
+  const weekNav = `
+    <div class="week-nav">
+      <button class="icon-btn" id="wk-prev" type="button" aria-label="Предыдущая неделя">‹</button>
+      <div class="week-nav-center">
+        <div class="week-nav-title">Неделя ${wm.weekNumber} • ${wm.parity}-я (${wm.parity === "1" ? "нечёт" : "чёт"})</div>
+        <div class="week-nav-sub">${esc(wm.rangeText)}</div>
+      </div>
+      ${state.scheduleWeekOffset !== 0 ? `<button class="btn btn-soft btn-sm" id="wk-today" type="button">Сегодня</button>` : ""}
+      <button class="btn ${state.scheduleShowAllWeeks ? "btn-primary" : "btn-soft"} btn-sm" id="wk-all" type="button">Все</button>
+      <button class="icon-btn" id="wk-next" type="button" aria-label="Следующая неделя">›</button>
+    </div>
+  `;
+
+  const todayYmd = ymdLocal(new Date());
+  const days = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб"];
+  const dayStrip = `
+    <div class="day-strip">
+      ${days
+        .map((lbl, idx) => {
+          const d = wm.dates[idx];
+          const isToday = ymdLocal(d) === todayYmd;
+          return `
+        <button class="day-pill ${state.scheduleDay === idx ? "active" : ""} ${isToday ? "today" : ""}" data-day="${idx}" type="button">
+          <span>${lbl}</span>
+          <span class="day-num">${d.getDate()}</span>
+          <span class="day-dot"></span>
+        </button>
+      `;
+        })
+        .join("")}
+    </div>
+  `;
+
+  const dayKey = String(state.scheduleDay);
+  const raw = state.scheduleDays[dayKey]?.lessons || [];
+  const filtered = raw.filter((l) => activeWeek === "all" || !l.week || l.week === activeWeek || l.week === "0");
+
+  main.innerHTML = `
+    ${modeSeg}
+    ${weekNav}
+    ${dayStrip}
+    ${state.errors.schedule ? `<div class="error-box">${esc(state.errors.schedule)}</div>` : ""}
+    ${
+      state.loading.schedule && !raw.length
+        ? `<div class="card center muted">Загружаем расписание...</div>`
+        : filtered.length
+        ? filtered.map((l) => publicLessonCardHtml(l, dayKey)).join("")
+        : `<div class="card center muted">В этот день пар нет</div>`
+    }
+  `;
+
+  main.querySelectorAll("[data-sm]").forEach((b) => {
+    b.onclick = () => {
+      state.scheduleMode = b.dataset.sm;
+      render();
+    };
+  });
+  document.getElementById("wk-prev").onclick = () => {
+    state.scheduleWeekOffset -= 1;
+    render();
+  };
+  document.getElementById("wk-next").onclick = () => {
+    state.scheduleWeekOffset += 1;
+    render();
+  };
+  if (document.getElementById("wk-today")) {
+    document.getElementById("wk-today").onclick = () => {
+      state.scheduleWeekOffset = 0;
+      state.scheduleDay = Math.min(etuWeekdayIndex(new Date()), 5);
+      render();
+    };
+  }
+  document.getElementById("wk-all").onclick = () => {
+    state.scheduleShowAllWeeks = !state.scheduleShowAllWeeks;
+    render();
+  };
+  main.querySelectorAll("[data-day]").forEach((b) => {
+    b.onclick = () => {
+      state.scheduleDay = Number(b.dataset.day);
+      render();
+    };
+  });
+  bindNoteButtons(main);
+}
+
+function renderStats(main) {
+  if (!state.user) {
+    main.innerHTML = `
+      <div class="card center" style="padding:28px 16px;">
+        <div style="font-size:38px;">📊</div>
+        <div style="font-weight:700;font-size:16px;margin-top:8px;">Статистика посещаемости</div>
+        <p class="small muted" style="margin:6px 0 14px;">Войдите через ETU ID, чтобы видеть процент посещений по предметам и отметки от преподавателей, старосты и СКУД.</p>
+        <button class="btn btn-primary" id="st-login">Войти через ETU ID</button>
+      </div>
+    `;
+    document.getElementById("st-login").onclick = () => openLoginSheet();
+    return;
+  }
+
+  if (!state.studentStats.length && !state.loading.stats && !state.errors.stats) {
+    loadStats();
+  }
+
+  const scopeSeg = isPermanentLeader()
+    ? `<div class="segmented">
+        <button class="seg-btn ${state.statsScope === "personal" ? "active" : ""}" data-ss="personal">Моя статистика</button>
+        <button class="seg-btn ${state.statsScope === "group" ? "active" : ""}" data-ss="group">Группа</button>
+      </div>`
+    : "";
+
+  if (state.statsScope === "group" && isPermanentLeader()) {
+    const members = state.groupStats?.group?.users || [];
+    const lessons = state.groupStats?.lessons || [];
+    const allInstances = [];
+    const perUser = {};
+    for (const les of lessons) {
+      for (const inst of les.lessonInstances || []) {
+        allInstances.push({
+          id: inst.id,
+          start: inst.start,
+          title: les.title || "Занятие",
+          subjectType: les.subjectType || "",
+          reports: inst.userLessonInstanceReports || [],
+        });
+        for (const rep of inst.userLessonInstanceReports || []) {
+          const uid = rep.userId ?? rep.user?.id;
+          if (!uid) continue;
+          if (!perUser[uid]) {
+            perUser[uid] = { counted: 0, teacher: 0, leader: 0, pacs: 0, leaderOnly: 0 };
+          }
+          if (isInstanceCounted(rep)) perUser[uid].counted++;
+          if (rep.teacherReported) perUser[uid].teacher++;
+          if (rep.groupLeaderReported) perUser[uid].leader++;
+          if (rep.accessReported) perUser[uid].pacs++;
+          if (isLeaderOnlyMark(rep)) perUser[uid].leaderOnly++;
+        }
+      }
+    }
+    const totalInstances = allInstances.length;
+
+    function buildGroupRowsHtml() {
+      const q = state.groupSearch.trim().toLowerCase();
+      const rows = members
+        .slice()
+        .sort((a, b) => fullName(a).localeCompare(fullName(b), "ru"))
+        .filter((u) => !q || fullName(u).toLowerCase().includes(q));
+      return rows.length
+        ? rows
+            .map((u) => {
+              const st = perUser[u.id] || { counted: 0, teacher: 0, leader: 0, pacs: 0, leaderOnly: 0 };
+              const pct = totalInstances ? Math.round((st.counted / totalInstances) * 100) : 0;
+              return `
+                <div class="card gs-student-card" data-uid="${u.id}" style="cursor:pointer;">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                    <div style="min-width:0;">
+                      <div style="font-weight:700;font-size:14px;">${esc(fullName(u))}</div>
+                      <div class="small muted">Зачтено ${st.counted} из ${totalInstances} (2/3) • П:${st.teacher} С:${st.leader} Т:${st.pacs}</div>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                      <b style="color:${pct >= 70 ? "var(--green)" : "var(--orange)"};">${pct}%</b>
+                      <span class="small muted">›</span>
+                    </div>
+                  </div>
+                  ${
+                    st.leaderOnly > 0
+                      ? `<div style="margin-top:6px;"><span class="pill pill-orange">⚠️ Отмечен только мной (без П/Т): ${st.leaderOnly}</span></div>`
+                      : ""
+                  }
+                </div>
+              `;
+            })
+            .join("")
+        : `<div class="card center muted">Нет данных по группе</div>`;
+    }
+
+    main.innerHTML = `
+      ${scopeSeg}
+      <input class="input" id="gs-search" type="search" placeholder="Поиск по фамилии" value="${esc(state.groupSearch)}" />
+      <div class="small muted" style="padding:0 2px;">Нажмите на студента, чтобы увидеть детали и расхождения</div>
+      <div id="gs-list" class="form-stack">${buildGroupRowsHtml()}</div>
+    `;
+
+    function bindGroupStudentClicks() {
+      document.querySelectorAll(".gs-student-card").forEach((el) => {
+        el.onclick = () => {
+          const uid = Number(el.dataset.uid);
+          const student = members.find((m) => m.id === uid);
+          if (student) openStudentStatsSheet(student, allInstances);
+        };
+      });
+    }
+
+    const inp = document.getElementById("gs-search");
+    inp.oninput = (e) => {
+      state.groupSearch = e.target.value;
+      const listEl = document.getElementById("gs-list");
+      if (listEl) {
+        listEl.innerHTML = buildGroupRowsHtml();
+        bindGroupStudentClicks();
+      }
+    };
+    bindGroupStudentClicks();
+    main.querySelectorAll("[data-ss]").forEach((b) => (b.onclick = () => ((state.statsScope = b.dataset.ss), render())));
+    return;
+  }
+
+  let total = 0;
+  let attTotal = 0;
+  for (const d of state.studentStats) {
+    for (const inst of d.lessonInstances || []) {
+      total++;
+      const r = inst.userLessonInstanceReports?.[0];
+      if (isInstanceCounted(r)) attTotal++;
+    }
+  }
+  const pct = total ? Math.round((attTotal / total) * 100) : 0;
+  const r = 30;
+  const circ = 2 * Math.PI * r;
+  const offset = circ * (1 - pct / 100);
+
+  main.innerHTML = `
+    ${scopeSeg}
+    ${state.errors.stats ? `<div class="error-box">${esc(state.errors.stats)}</div>` : ""}
+    <div class="card stats-summary">
+      <div class="ring-wrap">
+        <svg width="74" height="74" viewBox="0 0 74 74">
+          <circle cx="37" cy="37" r="${r}" fill="none" stroke="var(--fill)" stroke-width="8"></circle>
+          <circle cx="37" cy="37" r="${r}" fill="none" stroke="var(--blue)" stroke-width="8" stroke-linecap="round"
+            stroke-dasharray="${circ}" stroke-dashoffset="${offset}" transform="rotate(-90 37 37)"></circle>
+        </svg>
+        <div class="ring-text">${pct}%</div>
+      </div>
+      <div>
+        <div style="font-weight:700;font-size:16px;">Общая посещаемость</div>
+        <div class="small muted">Зачтено ${attTotal} из ${total} занятий</div>
+        <div class="small muted" style="margin-top:2px;">Критерий: 2 из 3 (Преп • Староста • СКУД)</div>
+      </div>
+    </div>
+    ${state.studentStats
+      .map((d) => {
+        const key = `${d.title}|${d.subjectType || ""}`;
+        const list = d.lessonInstances || [];
+        const att = list.filter((i) => isInstanceCounted(i.userLessonInstanceReports?.[0])).length;
+        const dpct = list.length ? Math.round((att / list.length) * 100) : 0;
+        const expanded = state.expandedStats.has(key);
+        return `
+          <div class="card">
+            <div class="disc-toggle" data-disc="${esc(key)}" style="display:flex;align-items:center;justify-content:space-between;cursor:pointer;gap:8px;">
+              <div>
+                <div style="font-weight:700;font-size:14px;">${esc(d.title)}${d.subjectType ? ` (${esc(d.subjectType)})` : ""}</div>
+                <div class="small muted">${att} из ${list.length} пар</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <b style="color:${dpct >= 70 ? "var(--green)" : "var(--orange)"};">${dpct}%</b>
+                <span class="small muted">${expanded ? "▲" : "▼"}</span>
+              </div>
+            </div>
+            <div class="progress-bar"><div class="progress-fill" style="width:${dpct}%;background:${dpct >= 70 ? "var(--green)" : "var(--orange)"};"></div></div>
+            ${
+              expanded
+                ? `<div style="margin-top:10px;border-top:1px solid var(--border);padding-top:6px;">
+                    ${list
+                      .map((inst) => {
+                        const rep = inst.userLessonInstanceReports?.[0] || {};
+                        return `
+                          <div class="list-item" style="padding:7px 0;">
+                            <span class="small muted">${esc(formatDateTime(inst.start))}</span>
+                            <div style="display:flex;gap:5px;">
+                              <span class="dot-badge ${rep.teacherReported ? "on-green" : ""}">П</span>
+                              <span class="dot-badge ${rep.groupLeaderReported ? "on-blue" : ""}">С</span>
+                              <span class="dot-badge ${rep.accessReported ? "on-purple" : ""}">Т</span>
+                            </div>
+                          </div>
+                        `;
+                      })
+                      .join("")}
+                    <div class="small muted" style="margin-top:6px;">П — преподаватель • С — староста • Т — турникет СКУД</div>
+                  </div>`
+                : ""
+            }
+          </div>
+        `;
+      })
+      .join("")}
+  `;
+  main.querySelectorAll("[data-ss]").forEach((b) => (b.onclick = () => ((state.statsScope = b.dataset.ss), render())));
+  main.querySelectorAll(".disc-toggle").forEach((el) => {
+    el.onclick = () => {
+      const k = el.dataset.disc;
+      if (state.expandedStats.has(k)) state.expandedStats.delete(k);
+      else state.expandedStats.add(k);
+      render();
+    };
+  });
+}
+
+function openStudentStatsSheet(student, allInstances) {
+  let tab = "leader"; // leader | mismatch | subjects | all
+  const rows = [];
+  for (const inst of allInstances) {
+    const rep = inst.reports.find((r) => (r.userId ?? r.user?.id) === student.id);
+    if (!rep) continue;
+    rows.push({
+      start: inst.start,
+      title: inst.title,
+      subjectType: inst.subjectType,
+      teacher: !!rep.teacherReported,
+      leader: !!rep.groupLeaderReported,
+      pacs: rep.accessReported === undefined || rep.accessReported === null ? null : !!rep.accessReported,
+      counted: isInstanceCounted(rep),
+      leaderOnly: isLeaderOnlyMark(rep),
+    });
+  }
+  rows.sort((a, b) => new Date(b.start) - new Date(a.start));
+
+  const countedN = rows.filter((x) => x.counted).length;
+  const teacherN = rows.filter((x) => x.teacher).length;
+  const leaderN = rows.filter((x) => x.leader).length;
+  const pacsN = rows.filter((x) => x.pacs).length;
+
+  openSheet(shortName(student), (body) => {
+    body.innerHTML = `
+      <div class="stat-kpis">
+        <div class="kpi-box"><div class="kpi-num">${countedN}/${rows.length}</div><div class="kpi-lbl">Зачёт 2/3</div></div>
+        <div class="kpi-box"><div class="kpi-num" style="color:var(--green);">${teacherN}</div><div class="kpi-lbl">Препод</div></div>
+        <div class="kpi-box"><div class="kpi-num" style="color:var(--blue);">${leaderN}</div><div class="kpi-lbl">Староста</div></div>
+        <div class="kpi-box"><div class="kpi-num" style="color:var(--purple);">${pacsN}</div><div class="kpi-lbl">СКУД</div></div>
+      </div>
+      <div class="segmented">
+        <button class="seg-btn active" data-st="leader">Мои (С)</button>
+        <button class="seg-btn" data-st="mismatch">1 из 3</button>
+        <button class="seg-btn" data-st="subjects">Предметы</button>
+        <button class="seg-btn" data-st="all">Все</button>
+      </div>
+      <div id="st-drill-list" class="sheet-scroll-list"></div>
+    `;
+
+    function draw() {
+      const listEl = document.getElementById("st-drill-list");
+      if (tab === "subjects") {
+        const bySubj = {};
+        for (const r of rows) {
+          const k = `${r.title}${r.subjectType ? ` (${r.subjectType})` : ""}`;
+          if (!bySubj[k]) bySubj[k] = { total: 0, counted: 0, leader: 0 };
+          bySubj[k].total++;
+          if (r.counted) bySubj[k].counted++;
+          if (r.leader) bySubj[k].leader++;
+        }
+        const entries = Object.entries(bySubj).sort((a, b) => a[0].localeCompare(b[0], "ru"));
+        listEl.innerHTML = entries
+          .map(([k, v]) => {
+            const p = v.total ? Math.round((v.counted / v.total) * 100) : 0;
+            return `
+              <div class="list-item">
+                <div style="min-width:0;">
+                  <div style="font-size:13px;font-weight:700;">${esc(k)}</div>
+                  <div class="small muted">Зачтено ${v.counted} из ${v.total} • отмечен мной: ${v.leader}</div>
+                </div>
+                <b style="color:${p >= 70 ? "var(--green)" : "var(--orange)"};">${p}%</b>
+              </div>
+            `;
+          })
+          .join("");
+        return;
+      }
+
+      let filtered = rows;
+      if (tab === "leader") {
+        filtered = rows.filter((r) => r.leader);
+      } else if (tab === "mismatch") {
+        filtered = rows.filter((r) => {
+          const arr = [r.teacher, r.leader].concat(r.pacs === null ? [] : [r.pacs]);
+          const sum = arr.filter(Boolean).length;
+          return sum === 1;
+        });
+      }
+
+      listEl.innerHTML = filtered.length
+        ? filtered
+            .map(
+              (r) => `
+          <div class="list-item">
+            <div style="min-width:0;">
+              <div style="font-size:13px;font-weight:700;">${esc(r.title)}${r.subjectType ? ` (${esc(r.subjectType)})` : ""}</div>
+              <div class="small muted">
+                ${esc(formatDateTime(r.start))}
+                ${r.leaderOnly ? ` • <span style="color:var(--orange);font-weight:700;">только староста</span>` : ""}
+              </div>
+            </div>
+            <div style="display:flex;gap:4px;flex-shrink:0;">
+              <span class="dot-badge ${r.teacher ? "on-green" : ""}">П</span>
+              <span class="dot-badge ${r.leader ? "on-blue" : ""}">С</span>
+              ${r.pacs !== null ? `<span class="dot-badge ${r.pacs ? "on-purple" : ""}">Т</span>` : ""}
+            </div>
+          </div>
+        `
+            )
+            .join("")
+        : `<div class="center muted" style="padding:24px;">Записей по этому фильтру нет</div>`;
+    }
+
+    body.querySelectorAll("[data-st]").forEach((b) => {
+      b.onclick = () => {
+        tab = b.dataset.st;
+        body.querySelectorAll("[data-st]").forEach((x) => x.classList.toggle("active", x === b));
+        draw();
+      };
+    });
+    draw();
+  });
+}
+
+function computeGpa(gradesTree) {
+  let sum = 0;
+  let cnt = 0;
+  let totalGrades = 0;
+  let debts = 0;
+  for (const yr of gradesTree || []) {
+    for (const sess of yr.sessions || []) {
+      for (const eg of sess.edu_groups || []) {
+        for (const g of eg.grades || []) {
+          totalGrades++;
+          if (g.has_debt) debts++;
+          const gr = (g.grade || "").toLowerCase();
+          if (gr.includes("отлич")) { sum += 5; cnt++; }
+          else if (gr.includes("хорош")) { sum += 4; cnt++; }
+          else if (gr.includes("удовлет")) { sum += 3; cnt++; }
+          else if (gr.includes("неудовлет") || gr === "неуд" || gr === "незачтено" || gr === "н/я" || gr === "н/а") {
+            sum += 2; cnt++;
+          }
+        }
+      }
+    }
+  }
+  return { gpa: cnt ? (sum / cnt).toFixed(2) : "—", totalGrades, debts };
+}
+
+function gradePillClass(gradeText) {
+  const g = (gradeText || "").toLowerCase();
+  if (g.includes("отлич")) return "pill-green";
+  if (g.includes("хорош")) return "pill-blue";
+  if (g.includes("удовлет")) return "pill-orange";
+  if (g.includes("неудовлет") || g.includes("незач") || g.includes("не яв")) return "pill-red";
+  if (g.includes("зач")) return "pill-indigo";
+  return "pill-gray";
+}
+
+async function openGradebookSheet() {
+  openSheet("Зачётная книжка", (body) => {
+    body.innerHTML = `<div class="center muted" style="padding:24px;">Загружаем зачётку...</div>`;
+  });
+  if (!state.lkGradebook) {
+    try {
+      state.lkGradebook = await apiFetch("/api/lk/gradebook");
+    } catch (e) {
+      document.getElementById("sheet-body").innerHTML = `<div class="error-box">${esc(e.message)}</div>`;
+      return;
+    }
+  }
+  const gb = state.lkGradebook;
+  const years = gb.grades || [];
+  const tickets = gb.regradeTickets || [];
+  const stats = computeGpa(years);
+  let selectedYearIdx = Math.max(0, years.length - 1);
+
+  const body = document.getElementById("sheet-body");
+  function draw() {
+    const yr = years[selectedYearIdx];
+    body.innerHTML = `
+      <div class="stat-kpis" style="grid-template-columns:repeat(3,1fr);">
+        <div class="kpi-box"><div class="kpi-num" style="color:var(--blue);">${stats.gpa}</div><div class="kpi-lbl">Средний балл</div></div>
+        <div class="kpi-box"><div class="kpi-num">${stats.totalGrades}</div><div class="kpi-lbl">Оценок</div></div>
+        <div class="kpi-box"><div class="kpi-num" style="color:${stats.debts ? "var(--red)" : "var(--green)"};">${stats.debts}</div><div class="kpi-lbl">Долги</div></div>
+      </div>
+      ${
+        tickets.length
+          ? `<div class="card" style="padding:10px 12px;"><b class="small">Направления на пересдачу: ${tickets.length}</b></div>`
+          : ""
+      }
+      ${
+        years.length > 1
+          ? `<select class="select" id="gb-year-sel">
+              ${years.map((y, idx) => `<option value="${idx}" ${idx === selectedYearIdx ? "selected" : ""}>${esc(y.name)} учебный год</option>`).join("")}
+            </select>`
+          : ""
+      }
+      <div class="sheet-scroll-list">
+        ${
+          !yr
+            ? `<div class="center muted" style="padding:20px;">Оценки пока отсутствуют</div>`
+            : (yr.sessions || [])
+                .map(
+                  (sess) => `
+                <div class="small muted" style="font-weight:700;margin:8px 0 4px;">${esc(sess.name || `Сессия ${sess.number || ""}`)}</div>
+                ${(sess.edu_groups || [])
+                  .map(
+                    (eg) => `
+                  <div class="card" style="padding:4px 12px;margin-bottom:8px;">
+                    ${(eg.grades || [])
+                      .map(
+                        (g) => `
+                      <div class="list-item">
+                        <div style="min-width:0;">
+                          <div style="font-size:13px;font-weight:700;">${esc(g.name)}</div>
+                          <div class="small muted">
+                            ${esc(g.type || "")}${g.teacher?.initials ? ` • ${esc(g.teacher.initials)}` : ""}${g.zets ? ` • ${g.zets} ЗЕТ` : ""}
+                          </div>
+                        </div>
+                        <span class="pill ${gradePillClass(g.grade)}">${esc(g.grade || "—")}</span>
+                      </div>
+                    `
+                      )
+                      .join("")}
+                  </div>
+                `
+                  )
+                  .join("")}
+              `
+                )
+                .join("")
+        }
+      </div>
+    `;
+    const sel = document.getElementById("gb-year-sel");
+    if (sel) {
+      sel.onchange = (e) => {
+        selectedYearIdx = Number(e.target.value);
+        draw();
+      };
+    }
+  }
+  draw();
+}
+
+function parseMonthKey(mk) {
+  const parts = String(mk || "").split(".");
+  if (parts.length !== 2) return 0;
+  const m = parseInt(parts[0], 10) || 0;
+  const y = parseInt(parts[1], 10) || 0;
+  return y * 100 + m;
+}
+
+function formatMonthKey(mk) {
+  const names = [
+    "", "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+    "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
+  ];
+  const parts = String(mk || "").split(".");
+  if (parts.length !== 2) return mk;
+  const m = parseInt(parts[0], 10) || 0;
+  return `${names[m] || parts[0]} ${parts[1]}`;
+}
+
+async function openHostelSheet() {
+  openSheet("Общежитие и баланс", (body) => {
+    body.innerHTML = `<div class="center muted" style="padding:24px;">Загружаем данные...</div>`;
+  });
+  if (!state.lkHostel) {
+    try {
+      state.lkHostel = await apiFetch("/api/lk/hostel");
+    } catch (e) {
+      document.getElementById("sheet-body").innerHTML = `<div class="error-box">${esc(e.message)}</div>`;
+      return;
+    }
+  }
+  const contracts = state.lkHostel.contracts || [];
+  const body = document.getElementById("sheet-body");
+  if (!contracts.length) {
+    body.innerHTML = `<div class="card center muted">Договоры на проживание в общежитии не найдены.</div>`;
+    return;
+  }
+  body.innerHTML = `
+    <div class="sheet-scroll-list">
+      ${contracts
+        .map((c) => {
+          const bal = Number(c.balance ?? 0);
+          const mPay = Number(c.monthly_payment ?? 0);
+          const dorm = c.dormitory || (c.hostel_number ? `№${c.hostel_number}` : "—");
+          const room = c.room || c.hostel_room || "—";
+          const opsObj = c.operations || {};
+          const monthKeys = Object.keys(opsObj).sort((a, b) => parseMonthKey(b) - parseMonthKey(a));
+          return `
+            <div class="card">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                <div>
+                  <div style="font-weight:700;font-size:15px;">Общежитие ${esc(dorm)}, комн. ${esc(room)}</div>
+                  <div class="small muted">Договор ${esc(c.number || "")} (${esc(c.active_from || "")} – ${esc(c.active_until || "")})</div>
+                </div>
+                <b style="font-size:18px;color:${bal >= mPay ? "var(--green)" : "var(--red)"};">${bal} ₽</b>
+              </div>
+              <div class="small muted" style="margin-top:6px;">Ежемесячный платёж: <b>${mPay} ₽</b></div>
+              <a class="btn btn-primary btn-full" href="https://lk.etu.ru/pay/" target="_blank" rel="noopener" style="margin-top:10px;text-decoration:none;">Пополнить баланс на lk.etu.ru ↗</a>
+              <div class="small muted" style="margin-top:6px;">Обновление баланса происходит в течение суток после оплаты.</div>
+            </div>
+            ${
+              monthKeys.length
+                ? `<div class="small muted" style="font-weight:700;">Начисления и оплаты</div>
+                   <div class="card" style="padding:4px 12px;">
+                     ${monthKeys
+                       .map((mk) => {
+                         const mData = opsObj[mk] || {};
+                         const items = mData.operations || [];
+                         return `
+                           <div class="list-item" style="flex-direction:column;align-items:stretch;gap:4px;">
+                             <div style="display:flex;justify-content:space-between;font-weight:700;font-size:13px;">
+                               <span>${esc(formatMonthKey(mk))}</span>
+                               <span class="pill ${mData.status === 1 ? "pill-green" : mData.status === -1 ? "pill-red" : "pill-gray"}">
+                                 ${mData.status === 1 ? "Оплачено" : mData.status === -1 ? "Долг" : "В ожидании"}
+                               </span>
+                             </div>
+                             ${items
+                               .map((op) => {
+                                 const detail = op.purpose === "Оплата" && op.operation_date ? op.operation_date : op.purpose;
+                                 return `
+                               <div style="display:flex;justify-content:space-between;font-size:12px;" class="muted">
+                                 <span>${esc(op.type || "")}${detail ? ` (${esc(detail)})` : ""}</span>
+                                 <b style="color:${Number(op.sum) >= 0 ? "var(--green)" : "var(--text)"};">${op.sum} ₽</b>
+                               </div>
+                             `;
+                               })
+                               .join("")}
+                           </div>
+                         `;
+                       })
+                       .join("")}
+                   </div>`
+                : ""
+            }
+          `;
+        })
+        .join("")}
+    </div>
+  `;
+}
+
+async function openScholarshipsSheet() {
+  openSheet("Стипендия", (body) => {
+    body.innerHTML = `<div class="center muted" style="padding:24px;">Загружаем данные...</div>`;
+  });
+  if (!state.lkScholarships) {
+    try {
+      state.lkScholarships = await apiFetch("/api/lk/scholarships");
+    } catch (e) {
+      document.getElementById("sheet-body").innerHTML = `<div class="error-box">${esc(e.message)}</div>`;
+      return;
+    }
+  }
+  const list = state.lkScholarships.scholarships || [];
+  const body = document.getElementById("sheet-body");
+  if (!list.length) {
+    body.innerHTML = `<div class="card center muted">Назначенные стипендии не найдены.</div>`;
+    return;
+  }
+  body.innerHTML = `
+    <div class="sheet-scroll-list">
+      ${list
+        .map(
+          (s) => `
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;">
+            <b>${esc(s.title || s.name || "Стипендия")}</b>
+            <b style="color:var(--green);">${esc(s.sum ?? 0)} ₽</b>
+          </div>
+          ${s.document_number ? `<div class="small muted" style="margin-top:4px;">${esc(s.document_type || "Приказ")} № ${esc(s.document_number)}</div>` : ""}
+          ${
+            (s.pays || []).length
+              ? `<div style="margin-top:8px;border-top:1px solid var(--border);padding-top:6px;">
+                  ${s.pays
+                    .slice(0, 6)
+                    .map(
+                      (p) => `
+                    <div class="list-item" style="padding:5px 0;font-size:12px;">
+                      <span class="muted">${esc(p.period_start || "")} – ${esc(p.period_end || "")}</span>
+                      <b>${esc(p.sum)} ₽</b>
+                    </div>
+                  `
+                    )
+                    .join("")}
+                </div>`
+              : ""
+          }
+        </div>
+      `
+        )
+        .join("")}
+    </div>
+  `;
+}
+
+function renderProfile(main) {
+  const isStandalone =
+    isNativeApp() || window.navigator.standalone === true || window.matchMedia("(display-mode: standalone)").matches;
+
+  const installCard = !isStandalone
+    ? `<div class="card">
+        <div style="font-weight:700;font-size:15px;">📲 Установить как приложение на iPhone</div>
+        <p class="small muted" style="margin:6px 0 0;">
+          В Safari нажмите кнопку <b>«Поделиться»</b> (квадрат со стрелкой вверх) и выберите <b>«На экран „Домой“»</b>. Приложение появится с иконкой рядом с обычными программами!
+        </p>
+        ${
+          state.serverInfo?.ips?.length
+            ? `<div class="small muted" style="margin-top:8px;">Адрес для iPhone в этой Wi-Fi сети: <b>http://${esc(state.serverInfo.ips[0])}:${state.serverInfo.port}</b></div>`
+            : ""
+        }
+      </div>`
+    : "";
+
+  const userCard = state.user
+    ? `<div class="card">
+        <div style="display:flex;align-items:center;gap:14px;">
+          <div class="avatar">${esc((state.user.surname?.[0] || "") + (state.user.name?.[0] || ""))}</div>
+          <div>
+            <div style="font-weight:700;font-size:16px;">${esc(fullName(state.user))}</div>
+            ${state.user.email ? `<div class="small muted">${esc(state.user.email)}</div>` : ""}
+            <div class="meta-row" style="margin-top:6px;margin-bottom:0;">
+              <span class="pill pill-blue">Группа ${esc(userGroupNumber(state.user) || state.groupNumber)}</span>
+              ${isPermanentLeader() ? `<span class="pill pill-indigo">👑 Староста</span>` : ""}
+            </div>
+          </div>
+        </div>
+        <button class="btn btn-danger btn-full" id="pr-logout" style="margin-top:12px;">Выйти из ETU ID</button>
+      </div>`
+    : `<div class="card">
+        <div style="font-weight:700;font-size:16px;">Гостевой режим</div>
+        <p class="small muted" style="margin:6px 0 12px;">Войдите через официальный ETU ID, чтобы загрузить посещаемость, зачётку, баланс общежития, статистику и СКУД.</p>
+        <button class="btn btn-primary btn-full" id="pr-login">Войти через ETU ID</button>
+      </div>`;
+
+  let lkHtml = "";
+  if (state.user) {
+    if (!state.lkConnected) {
+      lkHtml = `
+        <div class="card">
+          <div style="font-weight:700;font-size:15px;">🎓 Зачётка, общежитие и стипендия</div>
+          <p class="small muted" style="margin:6px 0 10px;">Перезайдите один раз через ETU ID, чтобы подключить данные с <b>lk.etu.ru</b>.</p>
+          <button class="btn btn-primary btn-sm" id="pr-lk-connect" type="button">Подключить ЛК ЛЭТИ</button>
+        </div>
+      `;
+    } else {
+      if (!state.lkGradebook && !state.lkHostel && !state.loading.lk) {
+        loadLkData();
+      }
+      const gpaInfo = state.lkGradebook ? computeGpa(state.lkGradebook.grades) : null;
+      const hostelList = state.lkHostel?.contracts || [];
+      const firstHostel = hostelList[0];
+      const schList = state.lkScholarships?.scholarships || [];
+
+      lkHtml = `
+        <div class="section-label">
+          <span>Личный кабинет ЛЭТИ</span>
+          <span class="spacer"></span>
+          <button class="sheet-text-btn small" id="pr-lk-ref">Обновить</button>
+        </div>
+        <div class="lk-grid">
+          <button class="lk-tile" id="lk-tile-gb" type="button">
+            <div class="lk-tile-head"><span>🎓 Зачётка</span><span>›</span></div>
+            <div class="lk-tile-val">${gpaInfo ? gpaInfo.gpa : state.loading.lk ? "..." : "—"}</div>
+            <div class="lk-tile-sub">${gpaInfo ? `Оценок: ${gpaInfo.totalGrades}${gpaInfo.debts ? ` • долги: ${gpaInfo.debts}` : ""}` : "Средний балл и оценки"}</div>
+          </button>
+          <button class="lk-tile" id="lk-tile-hostel" type="button">
+            <div class="lk-tile-head"><span>🏠 Общежитие</span><span>›</span></div>
+            <div class="lk-tile-val" style="${firstHostel ? `color:${Number(firstHostel.balance) >= Number(firstHostel.monthly_payment) ? "var(--green)" : "var(--red)"};` : ""}">
+              ${firstHostel ? `${firstHostel.balance} ₽` : state.lkHostel ? "Нет" : state.loading.lk ? "..." : "—"}
+            </div>
+            <div class="lk-tile-sub">
+              ${firstHostel ? `Общ. ${firstHostel.dormitory || firstHostel.hostel_number || ""}, к. ${firstHostel.room || firstHostel.hostel_room || ""}` : "Договор и баланс"}
+            </div>
+          </button>
+        </div>
+        ${
+          schList.length
+            ? `<button class="lk-tile" id="lk-tile-sch" type="button" style="width:100%;">
+                <div class="lk-tile-head"><span>💳 Стипендия</span><span>›</span></div>
+                <div class="lk-tile-val" style="color:var(--green);">${esc(schList[0].sum ?? 0)} ₽</div>
+                <div class="lk-tile-sub">${esc(schList[0].title || schList[0].name || "Назначенная выплата")}</div>
+              </button>`
+            : ""
+        }
+      `;
+    }
+  }
+
+  let pacsHtml = "";
+  if (state.user) {
+    if (!state.pacsRecords.length && !state.loading.pacs && !state.errors.pacs) {
+      loadPacs();
+    }
+    const shownPacs = state.showAllPacs ? state.pacsRecords : state.pacsRecords.slice(0, 15);
+    pacsHtml = `
+      <div class="section-label">
+        <span>Мой СКУД</span>
+        <span class="spacer"></span>
+        <button class="sheet-text-btn small" id="pr-pacs-ref">Обновить</button>
+      </div>
+      <div class="card" style="padding:4px 14px;">
+        ${
+          state.loading.pacs && !state.pacsRecords.length
+            ? `<div class="center muted" style="padding:14px;">Загружаем проходы...</div>`
+            : shownPacs.length
+            ? shownPacs
+                .map((r) => {
+                  const rawTitle = r.source?.title || "Турникет ЛЭТИ";
+                  const timeStr = formatDateTime(r.time);
+                  const displayTitle =
+                    rawTitle === "Неизвестный турникет" && timeStr.endsWith("23:59")
+                      ? "Авто-выход системы"
+                      : rawTitle;
+                  return `
+              <div class="list-item">
+                <div>
+                  <div style="font-size:14px;font-weight:600;">${esc(displayTitle)}</div>
+                  <div class="small muted">${esc(timeStr)}</div>
+                </div>
+                <span class="pill ${r.type === "enter" ? "pill-green" : "pill-gray"}">${r.type === "enter" ? "Вход" : "Выход"}</span>
+              </div>
+            `;
+                })
+                .join("") +
+              (state.pacsRecords.length > 15
+                ? `<div class="list-item" id="pr-pacs-more" style="cursor:pointer;justify-content:center;color:var(--blue);font-size:13px;font-weight:600;">
+                    ${state.showAllPacs ? "Свернуть" : `Показать все (${state.pacsRecords.length})`}
+                  </div>`
+                : "")
+            : `<div class="center muted" style="padding:14px;">Нет записей о проходах</div>`
+        }
+      </div>
+    `;
+  }
+
+  main.innerHTML = `
+    ${userCard}
+    ${lkHtml}
+    ${installCard}
+    ${pacsHtml}
+    <div class="section-label">Настройки</div>
+    <div class="card" style="padding:4px 14px;">
+      <div class="list-item" id="pr-grp" style="cursor:pointer;">
+        <span>Группа по умолчанию</span>
+        <span class="muted">${esc(state.groupNumber)} ▾</span>
+      </div>
+      <div class="list-item">
+        <span>Тема оформления</span>
+        <select class="select" id="pr-theme" style="width:auto;padding:6px 10px;font-size:13px;">
+          <option value="auto" ${state.theme === "auto" ? "selected" : ""}>Системная</option>
+          <option value="light" ${state.theme === "light" ? "selected" : ""}>Светлая</option>
+          <option value="dark" ${state.theme === "dark" ? "selected" : ""}>Тёмная</option>
+        </select>
+      </div>
+      <div class="list-item" id="pr-clear-cache" style="cursor:pointer;">
+        <span style="color:var(--red);">Очистить кэш расписания</span>
+      </div>
+    </div>
+    <div class="section-label">Порталы ЛЭТИ</div>
+    <div class="card" style="padding:4px 14px;">
+      <a class="list-item" href="https://lk.etu.ru/student" target="_blank" rel="noopener" style="text-decoration:none;color:var(--blue);">Личный кабинет (lk.etu.ru) ↗</a>
+      <a class="list-item" href="https://digital.etu.ru/attendance/student" target="_blank" rel="noopener" style="text-decoration:none;color:var(--blue);">ИС Посещаемость (digital.etu.ru) ↗</a>
+    </div>
+  `;
+
+  if (document.getElementById("pr-login")) document.getElementById("pr-login").onclick = () => openLoginSheet();
+  if (document.getElementById("pr-lk-connect")) document.getElementById("pr-lk-connect").onclick = () => openLoginSheet();
+  if (document.getElementById("pr-lk-ref")) document.getElementById("pr-lk-ref").onclick = () => loadLkData(true);
+  if (document.getElementById("lk-tile-gb")) document.getElementById("lk-tile-gb").onclick = () => openGradebookSheet();
+  if (document.getElementById("lk-tile-hostel")) document.getElementById("lk-tile-hostel").onclick = () => openHostelSheet();
+  if (document.getElementById("lk-tile-sch")) document.getElementById("lk-tile-sch").onclick = () => openScholarshipsSheet();
+  if (document.getElementById("pr-logout")) document.getElementById("pr-logout").onclick = () => logout();
+  if (document.getElementById("pr-pacs-ref")) document.getElementById("pr-pacs-ref").onclick = () => loadPacs();
+  if (document.getElementById("pr-pacs-more")) {
+    document.getElementById("pr-pacs-more").onclick = () => {
+      state.showAllPacs = !state.showAllPacs;
+      render();
+    };
+  }
+  document.getElementById("pr-grp").onclick = () => openGroupPickerSheet();
+  document.getElementById("pr-theme").onchange = (e) => applyTheme(e.target.value);
+  document.getElementById("pr-clear-cache").onclick = () => {
+    Object.keys(localStorage)
+      .filter((k) => k.startsWith(LS_CACHE))
+      .forEach((k) => localStorage.removeItem(k));
+    toast("Кэш очищен (личные заметки сохранены)");
+  };
+}
+
+// --- Boot ---
+document.querySelectorAll(".tab-btn").forEach((btn) => {
+  btn.onclick = () => {
+    state.tab = btn.dataset.tab;
+    render();
+  };
+});
+document.getElementById("sheet-cancel").onclick = () => closeSheet();
+document.getElementById("sheet-backdrop").onclick = (e) => {
+  if (e.target.id === "sheet-backdrop") closeSheet();
+};
+
+bootstrap();

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.EtuPulse" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:statusBarColor">#0E1B3F</item>
+        <item name="android:navigationBarColor">#1C1C1E</item>
+    </style>
+</resources>

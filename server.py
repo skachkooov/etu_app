@@ -1,0 +1,906 @@
+import datetime
+import http.cookiejar
+import json
+import mimetypes
+import os
+import re
+import socket
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+PORT = int(os.environ.get("PORT", "8787"))
+
+MOBILE_BASE = "https://digital.etu.ru/api/mobile"
+ATTENDANCE_BASE = "https://digital.etu.ru/attendance/api"
+ID_BASE = "https://api.id.etu.ru"
+ID_PORTAL_BASE = "https://api.id.etu.ru/portal"
+LK_BASE = "https://lk.etu.ru"
+
+PUBLIC_CACHE = {}
+GROUP_STATS_CACHE = {}
+CACHE_TTL_SECONDS = 300
+GROUP_STATS_TTL_SECONDS = 60
+
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def get_lan_ips():
+    ips = []
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            ip = info[4][0]
+            if not ip.startswith("127.") and not ip.startswith("169.254.") and ip not in ips:
+                ips.append(ip)
+    except Exception:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        if ip not in ips:
+            ips.insert(0, ip)
+    except Exception:
+        pass
+    return ips
+
+
+def cached_get_json(cache_key, url):
+    now = time.time()
+    entry = PUBLIC_CACHE.get(cache_key)
+    if entry and (now - entry[0]) < CACHE_TTL_SECONDS:
+        return entry[1]
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    PUBLIC_CACHE[cache_key] = (now, data)
+    return data
+
+
+def extract_cookie_value(set_cookie_headers, name):
+    for header in set_cookie_headers or []:
+        c = SimpleCookie()
+        try:
+            c.load(header)
+            if name in c:
+                return c[name].value
+        except Exception:
+            pass
+        m = re.search(rf"(?:^|;\s*){re.escape(name)}=([^;]+)", header)
+        if m:
+            return m.group(1)
+    return None
+
+
+def etu_id_login(email, password):
+    """Performs the official ETU ID OAuth2/PKCE flow on behalf of the user's browser session."""
+    no_redir_opener = urllib.request.build_opener(NoRedirectHandler())
+
+    # 1. Start OAuth flow on digital.etu.ru to get connect.digital-attendance cookie & id.etu.ru redirect
+    att_cookie = None
+    authorize_location = None
+    try:
+        resp = no_redir_opener.open(f"{ATTENDANCE_BASE}/auth/etuid", timeout=15)
+        authorize_location = resp.headers.get("Location")
+        att_cookie = extract_cookie_value(resp.headers.get_all("Set-Cookie"), "connect.digital-attendance")
+    except urllib.error.HTTPError as e:
+        if e.code in (301, 302, 303, 307, 308):
+            authorize_location = e.headers.get("Location")
+            att_cookie = extract_cookie_value(e.headers.get_all("Set-Cookie"), "connect.digital-attendance")
+        else:
+            raise RuntimeError(f"Ошибка инициализации входа ({e.code})")
+
+    if not authorize_location or not att_cookie:
+        raise RuntimeError("Не удалось начать авторизацию через ETU ID.")
+
+    parsed_auth = urllib.parse.urlparse(authorize_location)
+    oauth_query = parsed_auth.query
+
+    # 2. Initialize CSRF token and session on api.id.etu.ru
+    cj = http.cookiejar.CookieJar()
+    id_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    id_headers = {
+        "Accept": "application/json",
+        "Origin": "https://id.etu.ru",
+        "Referer": "https://id.etu.ru/",
+        "X-App-Locale": "ru",
+    }
+
+    init_req = urllib.request.Request(f"{ID_BASE}/initialize", headers=id_headers)
+    with id_opener.open(init_req, timeout=15) as r:
+        init_data = json.loads(r.read().decode("utf-8"))
+    csrf_token = init_data.get("token")
+    if not csrf_token:
+        raise RuntimeError("Не удалось получить CSRF-токен ETU ID.")
+
+    # 3. Submit email & password to api.id.etu.ru/auth/login
+    login_body = json.dumps({
+        "email": email,
+        "password": password,
+        "remember": True,
+        "_token": csrf_token,
+    }).encode("utf-8")
+    login_req = urllib.request.Request(
+        f"{ID_BASE}/auth/login",
+        data=login_body,
+        method="POST",
+        headers={**id_headers, "Content-Type": "application/json"},
+    )
+    try:
+        with id_opener.open(login_req, timeout=15) as r:
+            login_resp = json.loads(r.read().decode("utf-8"))
+            print("[auth] step 3 login ok", flush=True)
+    except urllib.error.HTTPError as e:
+        raw_err = e.read().decode("utf-8", errors="ignore")
+        print(f"[auth] step 3 login err {e.code}", flush=True)
+        msg = "Неверный логин или пароль ETU ID."
+        try:
+            err_json = json.loads(raw_err)
+            errors = err_json.get("errors")
+            if isinstance(errors, dict):
+                parts = []
+                for v in errors.values():
+                    if isinstance(v, list):
+                        parts.extend(str(x) for x in v)
+                    else:
+                        parts.append(str(v))
+                if parts:
+                    msg = " ".join(parts)
+            elif err_json.get("message"):
+                msg = str(err_json["message"])
+            elif err_json.get("error"):
+                msg = str(err_json["error"])
+        except Exception:
+            pass
+        raise PermissionError(msg)
+
+    # Refresh CSRF token after login session regeneration
+    try:
+        refresh_req = urllib.request.Request(f"{ID_BASE}/initialize", headers=id_headers)
+        with id_opener.open(refresh_req, timeout=15) as r:
+            refreshed = json.loads(r.read().decode("utf-8"))
+            if refreshed.get("token"):
+                csrf_token = refreshed["token"]
+    except Exception:
+        pass
+
+    # 4. Complete OAuth authorize step on api.id.etu.ru/portal
+    oauth_get_req = urllib.request.Request(
+        f"{ID_PORTAL_BASE}/oauth/authorize?{oauth_query}",
+        headers=id_headers,
+    )
+    try:
+        with id_opener.open(oauth_get_req, timeout=15) as r:
+            oauth_data = json.loads(r.read().decode("utf-8"))
+            print(f"[auth] step 4 GET oauth status={oauth_data.get('status')}", flush=True)
+    except urllib.error.HTTPError as e:
+        raw_err = e.read().decode("utf-8", errors="ignore")
+        print(f"[auth] step 4 GET oauth err {e.code}", flush=True)
+        raise RuntimeError(f"Ошибка OAuth ETU ID ({e.code}): {raw_err[:200]}")
+
+    callback_url = None
+    if oauth_data.get("status") == "redirect":
+        callback_url = oauth_data.get("redirect")
+    else:
+        inner = oauth_data.get("data") or {}
+        state = inner.get("state")
+        client_id = (inner.get("client") or {}).get("id")
+        auth_token = inner.get("auth_token")
+        if not (state and client_id and auth_token):
+            raise RuntimeError("ETU ID запросил дополнительное подтверждение. Попробуйте войти через cookie.")
+        approve_body = json.dumps({
+            "state": state,
+            "client_id": client_id,
+            "auth_token": auth_token,
+            "_token": csrf_token,
+        }).encode("utf-8")
+        approve_req = urllib.request.Request(
+            f"{ID_PORTAL_BASE}/oauth/authorize",
+            data=approve_body,
+            method="POST",
+            headers={**id_headers, "Content-Type": "application/json"},
+        )
+        with id_opener.open(approve_req, timeout=15) as r:
+            approve_data = json.loads(r.read().decode("utf-8"))
+            print(f"[auth] step 4 POST oauth status={approve_data.get('status')}", flush=True)
+        callback_url = approve_data.get("redirect")
+
+    if not callback_url:
+        raise RuntimeError("ETU ID не вернул ссылку перенаправления.")
+
+    # 5. Deliver authorization code to digital.etu.ru callback with the session cookie
+    current_url = callback_url
+    for _ in range(5):
+        cb_req = urllib.request.Request(
+            current_url,
+            headers={
+                "Cookie": f"connect.digital-attendance={att_cookie}",
+                "Accept": "text/html,application/json",
+            },
+        )
+        try:
+            with no_redir_opener.open(cb_req, timeout=15) as r:
+                new_cookie = extract_cookie_value(r.headers.get_all("Set-Cookie"), "connect.digital-attendance")
+                if new_cookie:
+                    att_cookie = new_cookie
+                break
+        except urllib.error.HTTPError as e:
+            new_cookie = extract_cookie_value(e.headers.get_all("Set-Cookie"), "connect.digital-attendance")
+            if new_cookie:
+                att_cookie = new_cookie
+            if e.code in (301, 302, 303, 307, 308):
+                loc = e.headers.get("Location")
+                if not loc:
+                    break
+                next_url = urllib.parse.urljoin(current_url, loc)
+                if urllib.parse.urlparse(next_url).netloc == "digital.etu.ru":
+                    current_url = next_url
+                    continue
+                break
+            raise RuntimeError(f"Ошибка завершения входа на digital.etu.ru ({e.code})")
+
+    # 6. Verify authenticated session on current-user
+    user_data = attendance_request("GET", "/auth/current-user", cookie=att_cookie)
+    if not isinstance(user_data, dict) or not user_data.get("user"):
+        raise RuntimeError("Сессия не подтверждена сервером ЛЭТИ.")
+
+    # 7. Non-fatal SSO into lk.etu.ru using the already authenticated id_opener
+    lk_cookie = lk_etu_id_sso(id_opener, id_headers, csrf_token)
+    return att_cookie, lk_cookie, user_data["user"]
+
+
+def lk_etu_id_sso(id_opener, id_headers, csrf_token):
+    """Uses the active api.id.etu.ru session to obtain an lk_etu_ru_session cookie."""
+    try:
+        lk_cj = http.cookiejar.CookieJar()
+        lk_no_redir = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(lk_cj), NoRedirectHandler()
+        )
+        init_url = f"{LK_BASE}/etuid/auth/initialize?force=1"
+        authorize_loc = None
+        try:
+            r = lk_no_redir.open(init_url, timeout=15)
+            authorize_loc = r.headers.get("Location")
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308):
+                authorize_loc = e.headers.get("Location")
+            else:
+                return None
+
+        if not authorize_loc:
+            return None
+
+        lk_query = urllib.parse.urlparse(authorize_loc).query
+        oauth_req = urllib.request.Request(
+            f"{ID_PORTAL_BASE}/oauth/authorize?{lk_query}", headers=id_headers
+        )
+        with id_opener.open(oauth_req, timeout=15) as r:
+            oauth_data = json.loads(r.read().decode("utf-8"))
+
+        cb_url = None
+        if oauth_data.get("status") == "redirect":
+            cb_url = oauth_data.get("redirect")
+        else:
+            inner = oauth_data.get("data") or {}
+            st = inner.get("state")
+            cid = (inner.get("client") or {}).get("id")
+            atok = inner.get("auth_token")
+            if st and cid and atok:
+                app_body = json.dumps({
+                    "state": st,
+                    "client_id": cid,
+                    "auth_token": atok,
+                    "_token": csrf_token,
+                }).encode("utf-8")
+                app_req = urllib.request.Request(
+                    f"{ID_PORTAL_BASE}/oauth/authorize",
+                    data=app_body,
+                    method="POST",
+                    headers={**id_headers, "Content-Type": "application/json"},
+                )
+                with id_opener.open(app_req, timeout=15) as r:
+                    cb_url = json.loads(r.read().decode("utf-8")).get("redirect")
+
+        if not cb_url:
+            return None
+
+        cur_url = cb_url
+        for _ in range(6):
+            req = urllib.request.Request(cur_url, headers={"Accept": "text/html,application/json"})
+            try:
+                with lk_no_redir.open(req, timeout=15) as r:
+                    break
+            except urllib.error.HTTPError as e:
+                if e.code in (301, 302, 303, 307, 308):
+                    loc = e.headers.get("Location")
+                    if not loc:
+                        break
+                    nxt = urllib.parse.urljoin(cur_url, loc)
+                    if urllib.parse.urlparse(nxt).netloc == "lk.etu.ru":
+                        cur_url = nxt
+                        continue
+                break
+
+        lk_sess = None
+        for c in lk_cj:
+            if c.name == "lk_etu_ru_session" and c.value:
+                lk_sess = c.value
+        if lk_sess:
+            # Quick verification call
+            lk_request("GET", "/api/profile/current", lk_cookie=lk_sess)
+            print("[auth] step 7 lk.etu.ru sso ok", flush=True)
+            return lk_sess
+    except Exception as ex:
+        print(f"[auth] step 7 lk sso skipped: {ex}", flush=True)
+    return None
+
+
+def lk_request(method, path, lk_cookie):
+    url = f"{LK_BASE}{path}"
+    headers = {
+        "Accept": "application/json",
+        "X-Requested-With": "XMLHttpRequest",
+        "Cookie": f"lk_etu_ru_session={lk_cookie}",
+    }
+    req = urllib.request.Request(url, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="ignore")
+        if e.code in (401, 403):
+            raise PermissionError("Сессия ЛК ЛЭТИ истекла — перезайдите через ETU ID.")
+        raise RuntimeError(f"LK HTTP {e.code}: {raw[:220]}")
+
+
+def get_group_stats_cached(cookie, group_id):
+    key = (hash(cookie), str(group_id))
+    now = time.time()
+    entry = GROUP_STATS_CACHE.get(key)
+    if entry and (now - entry[0]) < GROUP_STATS_TTL_SECONDS:
+        return entry[1]
+    data = attendance_request("GET", f"/schedule/stats/group/{urllib.parse.quote(str(group_id))}", cookie=cookie)
+    GROUP_STATS_CACHE[key] = (now, data)
+    return data
+
+
+def enrich_leader_students(cookie, lesson_id, group_id=None):
+    data = attendance_request(
+        "GET", f"/schedule/check-in/leader/{urllib.parse.quote(str(lesson_id))}", cookie=cookie
+    )
+    users = data.get("users") or []
+    hints_map = {}
+    if group_id:
+        try:
+            gstats = get_group_stats_cached(cookie, group_id)
+            for les in gstats.get("lessons") or []:
+                for inst in les.get("lessonInstances") or []:
+                    if str(inst.get("id")) == str(lesson_id):
+                        for rep in inst.get("userLessonInstanceReports") or []:
+                            uid = rep.get("userId") or (rep.get("user") or {}).get("id")
+                            if uid is not None:
+                                hints_map[int(uid)] = {
+                                    "teacherReported": bool(rep.get("teacherReported")),
+                                    "accessReported": rep.get("accessReported"),
+                                }
+                        break
+                if hints_map:
+                    break
+        except Exception:
+            pass
+
+    if hints_map:
+        for item in users:
+            uid = (item.get("user") or {}).get("id")
+            if uid is not None and int(uid) in hints_map:
+                h = hints_map[int(uid)]
+                item["teacherReported"] = h["teacherReported"]
+                if h["accessReported"] is not None:
+                    item["accessReported"] = bool(h["accessReported"])
+
+    return {"users": users, "hasHints": bool(hints_map)}
+
+
+def attendance_request(method, path, cookie, body=None):
+    url = f"{ATTENDANCE_BASE}{path}"
+    headers = {
+        "Accept": "application/json",
+        "Cookie": f"connect.digital-attendance={cookie}",
+    }
+    data_bytes = None
+    if body is not None:
+        data_bytes = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=data_bytes, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="ignore")
+        if e.code in (401, 403):
+            raise PermissionError("Сессия истекла или требуется авторизация.")
+        raise RuntimeError(f"HTTP {e.code}: {raw[:220]}")
+
+
+class EtuPulseHandler(BaseHTTPRequestHandler):
+    server_version = "EtuPulsePWA/1.0"
+
+    def log_message(self, format, *args):
+        # Keep console clean while logging requests
+        print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] {self.address_string()} - {format % args}", flush=True)
+
+    def read_json_body(self):
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length).decode("utf-8")
+        return json.loads(raw)
+
+    def get_cookie_by_name(self, name):
+        raw_cookie = self.headers.get("Cookie", "")
+        if not raw_cookie:
+            return None
+        c = SimpleCookie()
+        try:
+            c.load(raw_cookie)
+            if name in c:
+                val = c[name].value.strip()
+                return val or None
+        except Exception:
+            pass
+        m = re.search(rf"(?:^|;\s*){re.escape(name)}=([^;]+)", raw_cookie)
+        return m.group(1).strip() if m else None
+
+    def get_session_cookie(self):
+        return self.get_cookie_by_name("etu_att_session")
+
+    def get_lk_cookie(self):
+        return self.get_cookie_by_name("etu_lk_session")
+
+    def send_json(self, status, obj, extra_headers=None):
+        payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def send_file(self, file_path: Path):
+        if not file_path.exists() or not file_path.is_file():
+            self.send_error(404, "Not found")
+            return
+        mime, _ = mimetypes.guess_type(str(file_path))
+        if not mime:
+            mime = "application/octet-stream"
+        if mime.startswith("text/") or mime in ("application/javascript", "application/json"):
+            mime += "; charset=utf-8"
+        data = file_path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_error_response(self, err):
+        if isinstance(err, PermissionError):
+            self.send_json(401, {"error": str(err)})
+        else:
+            self.send_json(502, {"error": str(err)})
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        try:
+            # --- Server Info ---
+            if path == "/api/info":
+                self.send_json(200, {"ips": get_lan_ips(), "port": PORT})
+                return
+
+            # --- Public Schedule API ---
+            if path == "/api/public/semester":
+                data = cached_get_json("semester", f"{MOBILE_BASE}/semester")
+                self.send_json(200, data)
+                return
+
+            if path == "/api/public/groups":
+                data = cached_get_json("groups", f"{MOBILE_BASE}/groups")
+                self.send_json(200, data)
+                return
+
+            if path == "/api/public/schedule":
+                group = (qs.get("group") or [""])[0].strip()
+                if not group:
+                    self.send_json(400, {"error": "Не указана группа"})
+                    return
+                enc = urllib.parse.quote(group)
+                data = cached_get_json(f"sched:{group}", f"{MOBILE_BASE}/schedule?groupNumber={enc}")
+                self.send_json(200, data)
+                return
+
+            if path == "/api/public/exam":
+                group = (qs.get("group") or [""])[0].strip()
+                if not group:
+                    self.send_json(400, {"error": "Не указана группа"})
+                    return
+                enc = urllib.parse.quote(group)
+                data = cached_get_json(f"exam:{group}", f"{MOBILE_BASE}/exam?groupNumber={enc}")
+                self.send_json(200, data)
+                return
+
+            # --- Auth ---
+            if path == "/api/auth/me":
+                cookie = self.get_session_cookie()
+                if not cookie:
+                    self.send_json(401, {"error": "Не авторизован"})
+                    return
+                data = attendance_request("GET", "/auth/current-user", cookie=cookie)
+                if not data.get("user"):
+                    self.send_json(401, {"error": "Сессия недействительна"})
+                    return
+                data["lkConnected"] = bool(self.get_lk_cookie())
+                self.send_json(200, data)
+                return
+
+            # --- LK.ETU.RU API (Gradebook, Hostel, Scholarships) ---
+            if path.startswith("/api/lk/"):
+                lk_cookie = self.get_lk_cookie()
+                if not lk_cookie:
+                    self.send_json(401, {"error": "ЛК ЛЭТИ не подключён. Войдите заново через ETU ID."})
+                    return
+
+                if path == "/api/lk/profile":
+                    data = lk_request("GET", "/api/profile/current", lk_cookie=lk_cookie)
+                    self.send_json(200, data)
+                    return
+
+                if path == "/api/lk/gradebook":
+                    profile = lk_request("GET", "/api/profile/current", lk_cookie=lk_cookie)
+                    educations = profile.get("educations") or []
+                    req_edu_id = (qs.get("educationId") or [""])[0].strip()
+                    edu_id = None
+                    if req_edu_id and req_edu_id.isdigit():
+                        edu_id = int(req_edu_id)
+                    else:
+                        active = next(
+                            (e for e in educations if (e.get("dict_education_statuses") or {}).get("id") in (1, 2)),
+                            educations[0] if educations else None,
+                        )
+                        if active:
+                            edu_id = active.get("id")
+
+                    grades_data = {}
+                    if edu_id is not None:
+                        grades_data = lk_request("GET", f"/api/education/{edu_id}/grades", lk_cookie=lk_cookie)
+                    self.send_json(200, {
+                        "educations": educations,
+                        "educationId": edu_id,
+                        "grades": grades_data.get("grades") or [],
+                        "regradeTickets": grades_data.get("regrade_tickets") or [],
+                    })
+                    return
+
+                if path == "/api/lk/hostel":
+                    contracts = lk_request("GET", "/api/hostel-accommodation-contracts", lk_cookie=lk_cookie)
+                    if not isinstance(contracts, list) or not contracts:
+                        try:
+                            alt = lk_request("GET", "/api/hostel-contracts", lk_cookie=lk_cookie)
+                            if isinstance(alt, list) and alt:
+                                contracts = alt
+                        except Exception:
+                            pass
+                    enriched = []
+                    for c in (contracts if isinstance(contracts, list) else []):
+                        c_copy = dict(c)
+                        cid = c.get("id")
+                        ops = {}
+                        if cid is not None:
+                            try:
+                                ops = lk_request(
+                                    "GET", f"/api/hostel-accommodation-contracts/{cid}/operations", lk_cookie=lk_cookie
+                                )
+                            except Exception:
+                                ops = {}
+                        c_copy["operations"] = ops
+                        enriched.append(c_copy)
+                    self.send_json(200, {"contracts": enriched})
+                    return
+
+                if path == "/api/lk/scholarships":
+                    paygrounds = lk_request("GET", "/api/scholarships", lk_cookie=lk_cookie)
+                    items = []
+                    if isinstance(paygrounds, list):
+                        for pg in paygrounds[:5]:
+                            pg_copy = dict(pg)
+                            pid = pg.get("id")
+                            pays = []
+                            if pid is not None:
+                                try:
+                                    pays = lk_request("GET", f"/api/scholarships/{pid}/pays", lk_cookie=lk_cookie)
+                                except Exception:
+                                    pays = []
+                            pg_copy["pays"] = pays if isinstance(pays, list) else []
+                            items.append(pg_copy)
+                    self.send_json(200, {"scholarships": items})
+                    return
+
+                self.send_json(404, {"error": "Неизвестный маршрут LK"})
+                return
+
+            # --- Authenticated Attendance API ---
+            if path.startswith("/api/attendance/"):
+                cookie = self.get_session_cookie()
+                if not cookie:
+                    self.send_json(401, {"error": "Требуется вход через ETU ID"})
+                    return
+
+                if path == "/api/attendance/check-in":
+                    date_val = (qs.get("date") or [""])[0].strip()
+                    suffix = f"?date={urllib.parse.quote(date_val)}" if date_val else ""
+                    data = attendance_request("GET", f"/schedule/check-in{suffix}", cookie=cookie)
+                    self.send_json(200, data)
+                    return
+
+                if path.startswith("/api/attendance/leader/"):
+                    lesson_id = path.split("/api/attendance/leader/", 1)[1].strip("/")
+                    group_id = (qs.get("groupId") or [""])[0].strip() or None
+                    data = enrich_leader_students(cookie=cookie, lesson_id=lesson_id, group_id=group_id)
+                    self.send_json(200, data)
+                    return
+
+                if path == "/api/attendance/leader-group":
+                    data = attendance_request("GET", "/schedule/changes/leader/my-group", cookie=cookie)
+                    self.send_json(200, data)
+                    return
+
+                if path == "/api/attendance/leader-transfers":
+                    data = attendance_request("GET", "/schedule/changes/leader", cookie=cookie)
+                    self.send_json(200, data)
+                    return
+
+                if path == "/api/attendance/stats/student":
+                    data = attendance_request("GET", "/schedule/stats/student", cookie=cookie)
+                    self.send_json(200, data)
+                    return
+
+                if path.startswith("/api/attendance/stats/group/"):
+                    gid = path.split("/api/attendance/stats/group/", 1)[1].strip("/")
+                    data = attendance_request("GET", f"/schedule/stats/group/{urllib.parse.quote(gid)}", cookie=cookie)
+                    self.send_json(200, data)
+                    return
+
+                if path == "/api/attendance/pacs":
+                    sort_q = urllib.parse.quote('{"time":"desc"}')
+                    data = attendance_request(
+                        "GET", f"/integrations/user-access/me?limit=40&offset=0&sort={sort_q}", cookie=cookie
+                    )
+                    self.send_json(200, data)
+                    return
+
+                self.send_json(404, {"error": "Неизвестный маршрут"})
+                return
+
+            # --- Static PWA files ---
+            if path == "/" or path == "":
+                self.send_file(STATIC_DIR / "index.html")
+                return
+
+            rel = path.lstrip("/")
+            target = (STATIC_DIR / rel).resolve()
+            if STATIC_DIR.resolve() in target.parents and target.is_file():
+                self.send_file(target)
+                return
+
+            # SPA fallback
+            self.send_file(STATIC_DIR / "index.html")
+        except Exception as err:
+            self.handle_error_response(err)
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        try:
+            body = self.read_json_body()
+
+            if path == "/api/auth/login":
+                email = str(body.get("email") or "").strip()
+                password = str(body.get("password") or "")
+                if not email or not password:
+                    self.send_json(400, {"error": "Введите почту/логин ETU ID и пароль."})
+                    return
+                att_cookie, lk_cookie, user = etu_id_login(email, password)
+                headers = [
+                    (
+                        "Set-Cookie",
+                        f"etu_att_session={att_cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age=5184000",
+                    )
+                ]
+                if lk_cookie:
+                    headers.append((
+                        "Set-Cookie",
+                        f"etu_lk_session={lk_cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age=5184000",
+                    ))
+                self.send_json(200, {"user": user, "lkConnected": bool(lk_cookie)}, extra_headers=headers)
+                return
+
+            if path == "/api/auth/cookie":
+                raw = str(body.get("cookie") or "").strip()
+                if raw.startswith("connect.digital-attendance="):
+                    raw = raw.split("=", 1)[1].strip()
+                if not raw:
+                    self.send_json(400, {"error": "Вставьте значение cookie connect.digital-attendance."})
+                    return
+                data = attendance_request("GET", "/auth/current-user", cookie=raw)
+                if not data.get("user"):
+                    self.send_json(401, {"error": "Cookie недействительна."})
+                    return
+                cookie_hdr = (
+                    "Set-Cookie",
+                    f"etu_att_session={raw}; Path=/; HttpOnly; SameSite=Lax; Max-Age=5184000",
+                )
+                self.send_json(200, {"user": data["user"], "lkConnected": bool(self.get_lk_cookie())}, extra_headers=[cookie_hdr])
+                return
+
+            if path == "/api/auth/logout":
+                cookie = self.get_session_cookie()
+                if cookie:
+                    try:
+                        attendance_request("GET", "/auth/logout", cookie=cookie)
+                    except Exception:
+                        pass
+                headers = [
+                    ("Set-Cookie", "etu_att_session=; Path=/; HttpOnly; Max-Age=0"),
+                    ("Set-Cookie", "etu_lk_session=; Path=/; HttpOnly; Max-Age=0"),
+                ]
+                self.send_json(200, {"ok": True}, extra_headers=headers)
+                return
+
+            cookie = self.get_session_cookie()
+            if not cookie:
+                self.send_json(401, {"error": "Требуется вход через ETU ID"})
+                return
+
+            if path.startswith("/api/attendance/leader/"):
+                lesson_id = path.split("/api/attendance/leader/", 1)[1].strip("/")
+                data = attendance_request(
+                    "POST", f"/schedule/check-in/leader/{urllib.parse.quote(lesson_id)}", cookie=cookie, body=body
+                )
+                self.send_json(200, data)
+                return
+
+            if path == "/api/attendance/leader-transfers":
+                user_id = int(body.get("userId"))
+                start_str = str(body.get("startDate") or "")
+                end_str = str(body.get("endDate") or "")
+                start_d = datetime.date.fromisoformat(start_str)
+                end_d = datetime.date.fromisoformat(end_str)
+                if end_d < start_d:
+                    self.send_json(400, {"error": "Дата окончания раньше даты начала."})
+                    return
+
+                # Revoke existing temp leader if present
+                existing = attendance_request("GET", "/schedule/changes/leader", cookie=cookie)
+                if isinstance(existing, list) and existing:
+                    old_uid = existing[0]["user"]["id"]
+                    old_ids = [str(x["lessonInstanceId"]) for x in existing]
+                    attendance_request(
+                        "DELETE",
+                        "/schedule/changes/leader",
+                        cookie=cookie,
+                        body={"user": {"id": old_uid}, "lessonInstanceId": old_ids},
+                    )
+
+                # Gather lesson instances across all weeks in [start_d, end_d]
+                anchors = []
+                cur = start_d
+                while cur <= end_d:
+                    anchors.append(cur.isoformat())
+                    cur += datetime.timedelta(days=7)
+                if end_d.isoformat() not in anchors:
+                    anchors.append(end_d.isoformat())
+
+                collected = []
+                seen = set()
+                for anchor in anchors:
+                    week_items = attendance_request("GET", f"/schedule/check-in?date={anchor}", cookie=cookie)
+                    for item in week_items or []:
+                        lid = str(item.get("id"))
+                        if lid in seen:
+                            continue
+                        st_raw = str(item.get("start") or "")[:10]
+                        try:
+                            st_date = datetime.date.fromisoformat(st_raw)
+                        except ValueError:
+                            continue
+                        if start_d <= st_date <= end_d:
+                            seen.add(lid)
+                            collected.append(lid)
+
+                if not collected:
+                    self.send_json(400, {"error": "В выбранные даты занятий не найдено."})
+                    return
+
+                attendance_request(
+                    "POST",
+                    "/schedule/changes/leader",
+                    cookie=cookie,
+                    body={"user": {"id": user_id}, "lessonInstanceId": collected},
+                )
+                updated = attendance_request("GET", "/schedule/changes/leader", cookie=cookie)
+                self.send_json(200, updated)
+                return
+
+            self.send_json(404, {"error": "Неизвестный маршрут"})
+        except Exception as err:
+            self.handle_error_response(err)
+
+    def do_DELETE(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        try:
+            cookie = self.get_session_cookie()
+            if not cookie:
+                self.send_json(401, {"error": "Требуется вход через ETU ID"})
+                return
+
+            if path == "/api/attendance/leader-transfers":
+                existing = attendance_request("GET", "/schedule/changes/leader", cookie=cookie)
+                if isinstance(existing, list) and existing:
+                    uid = existing[0]["user"]["id"]
+                    ids = [str(x["lessonInstanceId"]) for x in existing]
+                    attendance_request(
+                        "DELETE",
+                        "/schedule/changes/leader",
+                        cookie=cookie,
+                        body={"user": {"id": uid}, "lessonInstanceId": ids},
+                    )
+                self.send_json(200, {"ok": True})
+                return
+
+            self.send_json(404, {"error": "Неизвестный маршрут"})
+        except Exception as err:
+            self.handle_error_response(err)
+
+
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
+def main():
+    STATIC_DIR.mkdir(parents=True, exist_ok=True)
+    server = ReusableThreadingHTTPServer(("0.0.0.0", PORT), EtuPulseHandler)
+    ips = get_lan_ips()
+    print("=" * 54)
+    print("  ЛЭТИ Пульс (PWA-сервер) запущен!")
+    print(f"  На этом ПК:   http://localhost:{PORT}")
+    for ip in ips:
+        print(f"  На iPhone:    http://{ip}:{PORT}")
+    print("=" * 54)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nСервер остановлен.")
+
+
+if __name__ == "__main__":
+    main()

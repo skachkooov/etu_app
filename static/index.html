@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="ЛЭТИ Пульс" />
+  <meta name="theme-color" content="#0E1B3F" />
+  <title>ЛЭТИ Пульс</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="apple-touch-icon" href="./icon.png" />
+  <link rel="icon" type="image/png" href="./icon.png" />
+  <link rel="stylesheet" href="./app.css" />
+</head>
+<body>
+  <div id="app">
+    <header class="top-bar">
+      <div class="top-bar-inner">
+        <div class="top-title-wrap">
+          <h1 id="header-title">ЛЭТИ Пульс</h1>
+          <span id="header-subtitle" class="top-subtitle"></span>
+        </div>
+        <div id="header-actions" class="header-actions"></div>
+      </div>
+    </header>
+
+    <main id="main-content" class="main-content"></main>
+
+    <nav class="tab-bar" aria-label="Навигация">
+      <button class="tab-btn active" data-tab="today" type="button">
+        <span class="tab-icon" aria-hidden="true">✓</span>
+        <span class="tab-label">Сегодня</span>
+      </button>
+      <button class="tab-btn" data-tab="schedule" type="button">
+        <span class="tab-icon" aria-hidden="true">📅</span>
+        <span class="tab-label">Расписание</span>
+      </button>
+      <button class="tab-btn" data-tab="stats" type="button">
+        <span class="tab-icon" aria-hidden="true">📊</span>
+        <span class="tab-label">Статистика</span>
+      </button>
+      <button class="tab-btn" data-tab="profile" type="button">
+        <span class="tab-icon" aria-hidden="true">👤</span>
+        <span class="tab-label">Профиль</span>
+      </button>
+    </nav>
+  </div>
+
+  <div id="sheet-backdrop" class="sheet-backdrop hidden">
+    <div id="sheet-panel" class="sheet-panel" role="dialog" aria-modal="true">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <button id="sheet-cancel" class="sheet-text-btn" type="button">Закрыть</button>
+        <h2 id="sheet-title" class="sheet-title"></h2>
+        <div id="sheet-right-action"></div>
+      </div>
+      <div id="sheet-body" class="sheet-body"></div>
+    </div>
+  </div>
+
+  <div id="toast-root" class="toast-root"></div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
