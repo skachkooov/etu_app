@@ -5,7 +5,12 @@ on:
     branches:
       - main
       - master
+    tags:
+      - "v*"
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-android:
@@ -34,7 +39,7 @@ jobs:
 
       - name: Verify permanent signing keystore
         run: |
-          keytool -list -keystore android/app/etupulse-signing.p12 -storetype PKCS12 -storepass etupulse123
+          keytool -list -keystore android/app/etupulse-signing.p12 -storetype PKCS12 -storepass "${ANDROID_KEYSTORE_PASSWORD:-etupulse123}"
 
       - name: Build Release APK (signed with permanent keystore)
         working-directory: android
@@ -99,3 +104,108 @@ jobs:
           name: EtuPulse-iOS
           path: EtuPulse.ipa
           retention-days: 30
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-android, build-ios]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create or update GitHub Releases with changelog & binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_TAG: ${{ github.ref_name }}
+        run: |
+          ls -lh release-assets/
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import tempfile
+
+          current_tag = os.environ["CURRENT_TAG"]
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+
+          # Parse sections: ## vX.Y.Z ...
+          sections = {}
+          matches = list(re.finditer(r"(?m)^##\s+(v\d+\.\d+\.\d+)\s*$", changelog))
+          for idx, m in enumerate(matches):
+              tag = m.group(1)
+              start = m.end()
+              end = matches[idx + 1].start() if idx + 1 < len(matches) else len(changelog)
+              body = changelog[start:end].strip()
+              sections[tag] = body
+
+          def gh_json(args):
+              out = subprocess.check_output(["gh", *args], text=True)
+              return json.loads(out) if out.strip() else []
+
+          existing = {r["tagName"] for r in gh_json(["release", "list", "--limit", "100", "--json", "tagName"])}
+          all_tags = subprocess.check_output(["git", "tag", "--sort=v:refname"], text=True).splitlines()
+
+          # Backfill older tags that have entries in CHANGELOG.md but no GitHub Release yet
+          for tag in all_tags:
+              if tag == current_tag or tag in existing or tag not in sections:
+                  continue
+              with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tf:
+                  tf.write(f"### Что нового в {tag}\n\n{sections[tag]}\n")
+                  notes_path = tf.name
+              subprocess.check_call([
+                  "gh", "release", "create", tag,
+                  "--title", f"ЛЭТИ Пульс {tag}",
+                  "--notes-file", notes_path,
+                  "--latest=false",
+              ])
+              os.unlink(notes_path)
+
+          notes_body = sections.get(current_tag, f"Обновление **{current_tag}**.")
+          assets_table = (
+              "\n\n### Файлы для установки\n"
+              "| Платформа | Файл | Примечание |\n"
+              "| --- | --- | --- |\n"
+              "| 🤖 Android | `EtuPulse.apk` | Готовый подписанный APK (стабильный ключ с v1.0.3) |\n"
+              "| 🍎 iPhone (iOS) | `EtuPulse.ipa` | Установка через AltStore / SideStore / Sideloadly |\n"
+          )
+          with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tf:
+              tf.write(f"### Что нового в {current_tag}\n\n{notes_body}{assets_table}")
+              cur_notes = tf.name
+
+          apk_path = "release-assets/EtuPulse.apk"
+          ipa_path = "release-assets/EtuPulse.ipa"
+
+          if current_tag in existing:
+              subprocess.check_call([
+                  "gh", "release", "upload", current_tag, apk_path, ipa_path, "--clobber"
+              ])
+              subprocess.check_call([
+                  "gh", "release", "edit", current_tag,
+                  "--title", f"ЛЭТИ Пульс {current_tag}",
+                  "--notes-file", cur_notes,
+                  "--latest",
+              ])
+          else:
+              subprocess.check_call([
+                  "gh", "release", "create", current_tag,
+                  apk_path, ipa_path,
+                  "--title", f"ЛЭТИ Пульс {current_tag}",
+                  "--notes-file", cur_notes,
+                  "--latest",
+              ])
+          os.unlink(cur_notes)
+          PY

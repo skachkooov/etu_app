@@ -1110,7 +1110,7 @@ function openGroupPickerSheet() {
         <span class="small muted">Выберите факультет и курс или введите номер</span>
         <span class="pill pill-blue">Текущая: ${esc(state.groupNumber)}</span>
       </div>
-      <input class="input" id="gp-search" type="search" placeholder="Номер группы или факультет (например, 4181)" value="" />
+      <input class="input" id="gp-search" type="search" placeholder="Номер группы или факультет (например, 4101)" value="" />
       <div id="gp-list" class="sheet-scroll-list"></div>
     `;
 

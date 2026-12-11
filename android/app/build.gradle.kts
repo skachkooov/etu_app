@@ -11,17 +11,18 @@ android {
         applicationId = "ru.etupulse.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "1.0.3"
+        versionCode = 5
+        versionName = "1.0.4"
     }
 
     signingConfigs {
         create("stable") {
-            storeFile = file("etupulse-signing.p12")
+            val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+            storeFile = if (!ksPath.isNullOrBlank()) file(ksPath) else file("etupulse-signing.p12")
             storeType = "PKCS12"
-            storePassword = "etupulse123"
-            keyAlias = "etupulse"
-            keyPassword = "etupulse123"
+            storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: "etupulse123"
+            keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: "etupulse"
+            keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: "etupulse123"
         }
     }
 
