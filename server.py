@@ -18,6 +18,7 @@ STATIC_DIR = BASE_DIR / "static"
 PORT = int(os.environ.get("PORT", "8787"))
 
 MOBILE_BASE = "https://digital.etu.ru/api/mobile"
+DIGITAL_GENERAL_BASE = "https://digital.etu.ru/api/general"
 ATTENDANCE_BASE = "https://digital.etu.ru/attendance/api"
 ID_BASE = "https://api.id.etu.ru"
 ID_PORTAL_BASE = "https://api.id.etu.ru/portal"
@@ -346,14 +347,20 @@ def lk_etu_id_sso(id_opener, id_headers, csrf_token):
     return None
 
 
-def lk_request(method, path, lk_cookie):
+def lk_request(method, path, lk_cookie, body=None, extra_headers=None):
     url = f"{LK_BASE}{path}"
     headers = {
         "Accept": "application/json",
         "X-Requested-With": "XMLHttpRequest",
         "Cookie": f"lk_etu_ru_session={lk_cookie}",
     }
-    req = urllib.request.Request(url, method=method, headers=headers)
+    if extra_headers:
+        headers.update(extra_headers)
+    data_bytes = None
+    if body is not None:
+        data_bytes = json.dumps(body).encode("utf-8") if not isinstance(body, (bytes, str)) else (body.encode("utf-8") if isinstance(body, str) else body)
+        headers.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data_bytes, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             raw = resp.read().decode("utf-8")
@@ -363,6 +370,37 @@ def lk_request(method, path, lk_cookie):
         if e.code in (401, 403):
             raise PermissionError("Сессия ЛК ЛЭТИ истекла — перезайдите через ETU ID.")
         raise RuntimeError(f"LK HTTP {e.code}: {raw[:220]}")
+
+
+def lk_patch(path, lk_cookie):
+    xsrf_raw = None
+    pre_req = urllib.request.Request(
+        f"{LK_BASE}/api/profile/menu_counters",
+        method="GET",
+        headers={
+            "Accept": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+            "Cookie": f"lk_etu_ru_session={lk_cookie}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(pre_req, timeout=15) as resp:
+            xsrf_raw = extract_cookie_value(resp.headers.get_all("Set-Cookie"), "XSRF-TOKEN")
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise PermissionError("Сессия ЛК ЛЭТИ истекла — перезайдите через ETU ID.")
+        xsrf_raw = extract_cookie_value(e.headers.get_all("Set-Cookie"), "XSRF-TOKEN")
+
+    cookie_hdr = f"lk_etu_ru_session={lk_cookie}"
+    headers = {
+        "Origin": LK_BASE,
+        "Referer": f"{LK_BASE}/student",
+    }
+    if xsrf_raw:
+        cookie_hdr += f"; XSRF-TOKEN={xsrf_raw}"
+        headers["X-XSRF-TOKEN"] = urllib.parse.unquote(xsrf_raw)
+    headers["Cookie"] = cookie_hdr
+    return lk_request("PATCH", path, lk_cookie=lk_cookie, extra_headers=headers)
 
 
 def get_group_stats_cached(cookie, group_id):
@@ -548,6 +586,24 @@ class EtuPulseHandler(BaseHTTPRequestHandler):
                 self.send_json(200, data)
                 return
 
+            if path == "/api/public/teachers":
+                data = cached_get_json(
+                    "teachers",
+                    f"{DIGITAL_GENERAL_BASE}/dicts/teachers?showOnlyHavingLessons=true&semesterSeasonId=current",
+                )
+                self.send_json(200, data)
+                return
+
+            if path == "/api/public/teacher-schedule":
+                tid = (qs.get("teacherId") or [""])[0].strip()
+                if not tid or not tid.isdigit():
+                    self.send_json(400, {"error": "Не указан преподаватель"})
+                    return
+                enc = urllib.parse.quote(tid)
+                data = cached_get_json(f"tsched:{tid}", f"{MOBILE_BASE}/schedule?anyTeacherId={enc}")
+                self.send_json(200, data)
+                return
+
             # --- Auth ---
             if path == "/api/auth/me":
                 cookie = self.get_session_cookie()
@@ -642,6 +698,13 @@ class EtuPulseHandler(BaseHTTPRequestHandler):
                             pg_copy["pays"] = pays if isinstance(pays, list) else []
                             items.append(pg_copy)
                     self.send_json(200, {"scholarships": items})
+                    return
+
+                if path == "/api/lk/notifications":
+                    raw = lk_request("GET", "/api/profile/notifications", lk_cookie=lk_cookie)
+                    notifs = raw if isinstance(raw, list) else (raw.get("notifications") or raw.get("data") or [])
+                    unread = sum(1 for n in notifs if isinstance(n, dict) and not n.get("read_at"))
+                    self.send_json(200, {"notifications": notifs, "unreadCount": unread})
                     return
 
                 self.send_json(404, {"error": "Неизвестный маршрут LK"})
@@ -773,6 +836,21 @@ class EtuPulseHandler(BaseHTTPRequestHandler):
                     ("Set-Cookie", "etu_lk_session=; Path=/; HttpOnly; Max-Age=0"),
                 ]
                 self.send_json(200, {"ok": True}, extra_headers=headers)
+                return
+
+            if path == "/api/lk/notifications/read":
+                lk_cookie = self.get_lk_cookie()
+                if not lk_cookie:
+                    self.send_json(401, {"error": "ЛК ЛЭТИ не подключён. Войдите заново через ETU ID."})
+                    return
+                nid = str(body.get("id") or "").strip()
+                target = (
+                    f"/api/profile/notifications/read/{urllib.parse.quote(nid)}"
+                    if nid
+                    else "/api/profile/notifications/read"
+                )
+                lk_patch(target, lk_cookie)
+                self.send_json(200, {"ok": True})
                 return
 
             cookie = self.get_session_cookie()

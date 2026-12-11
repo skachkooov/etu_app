@@ -9,8 +9,10 @@ import java.io.InputStreamReader
 import java.net.CookieManager
 import java.net.CookiePolicy
 import java.net.HttpURLConnection
+import java.net.ProtocolException
 import java.net.URI
 import java.net.URL
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.time.LocalDate
@@ -20,6 +22,7 @@ class EtuBackend(context: Context) {
 
     companion object {
         private const val MOBILE_BASE = "https://digital.etu.ru/api/mobile"
+        private const val DIGITAL_GENERAL_BASE = "https://digital.etu.ru/api/general"
         private const val ATTENDANCE_BASE = "https://digital.etu.ru/attendance/api"
         private const val ID_BASE = "https://api.id.etu.ru"
         private const val ID_PORTAL_BASE = "https://api.id.etu.ru/portal"
@@ -76,6 +79,21 @@ class EtuBackend(context: Context) {
                     if (grp.isEmpty()) return 400 to errJson("Не указана группа")
                     val enc = URLEncoder.encode(grp, "UTF-8")
                     200 to cachedPublicGet("exam:$grp", "$MOBILE_BASE/exam?groupNumber=$enc")
+                }
+
+                path == "/api/public/teachers" && m == "GET" ->
+                    200 to cachedPublicGet(
+                        "teachers",
+                        "$DIGITAL_GENERAL_BASE/dicts/teachers?showOnlyHavingLessons=true&semesterSeasonId=current"
+                    )
+
+                path == "/api/public/teacher-schedule" && m == "GET" -> {
+                    val tid = uri.getQueryParameter("teacherId")?.trim().orEmpty()
+                    if (tid.isEmpty() || !tid.all { it.isDigit() }) {
+                        return 400 to errJson("Не указан преподаватель")
+                    }
+                    val enc = URLEncoder.encode(tid, "UTF-8")
+                    200 to cachedPublicGet("tsched:$tid", "$MOBILE_BASE/schedule?anyTeacherId=$enc")
                 }
 
                 path == "/api/auth/me" && m == "GET" -> {
@@ -135,7 +153,7 @@ class EtuBackend(context: Context) {
                     200 to """{"ok":true}"""
                 }
 
-                path.startsWith("/api/lk/") -> handleLk(m, path, uri)
+                path.startsWith("/api/lk/") -> handleLk(m, path, uri, bodyStr)
 
                 path.startsWith("/api/attendance/") -> handleAttendance(m, path, uri, bodyStr)
 
@@ -277,9 +295,45 @@ class EtuBackend(context: Context) {
         return 404 to errJson("Неизвестный маршрут")
     }
 
-    private fun handleLk(method: String, path: String, uri: Uri): Pair<Int, String> {
+    private fun handleLk(method: String, path: String, uri: Uri, bodyStr: String): Pair<Int, String> {
         val lk = lkCookie ?: return 401 to errJson("ЛК ЛЭТИ не подключён. Войдите заново через ETU ID.")
+
+        if (path == "/api/lk/notifications/read" && method == "POST") {
+            val body = JSONObject(bodyStr.ifBlank { "{}" })
+            val nid = body.optString("id", "").takeIf { !body.isNull("id") }?.trim().orEmpty()
+            val target = if (nid.isNotEmpty()) {
+                "/api/profile/notifications/read/${URLEncoder.encode(nid, "UTF-8")}"
+            } else {
+                "/api/profile/notifications/read"
+            }
+            lkPatch(target, lk)
+            return 200 to """{"ok":true}"""
+        }
+
         if (method != "GET") return 404 to errJson("Неизвестный маршрут")
+
+        if (path == "/api/lk/notifications") {
+            val raw = lkRequest("/api/profile/notifications", lk).trim()
+            val arr = when {
+                raw.startsWith("[") -> JSONArray(raw)
+                raw.startsWith("{") -> {
+                    val obj = JSONObject(raw)
+                    obj.optJSONArray("notifications") ?: obj.optJSONArray("data") ?: JSONArray()
+                }
+                else -> JSONArray()
+            }
+            var unread = 0
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                if (item.isNull("read_at") || item.optString("read_at", "").isBlank()) {
+                    unread++
+                }
+            }
+            return 200 to JSONObject().apply {
+                put("notifications", arr)
+                put("unreadCount", unread)
+            }.toString()
+        }
 
         if (path == "/api/lk/profile") {
             return 200 to lkRequest("/api/profile/current", lk)
@@ -640,6 +694,53 @@ class EtuBackend(context: Context) {
             "Cookie" to "lk_etu_ru_session=$lkSess"
         )
         val res = httpCall("GET", "$LK_BASE$path", headers = headers)
+        if (res.code == 401 || res.code == 403) {
+            throw UnauthorizedException("Сессия ЛК ЛЭТИ истекла — перезайдите через ETU ID.")
+        }
+        if (res.code !in 200..299) {
+            throw RuntimeException("LK HTTP ${res.code}: ${res.body.take(200)}")
+        }
+        return res.body.ifBlank { "{}" }
+    }
+
+    private fun lkPatch(path: String, lkSess: String): String {
+        val preRes = httpCall(
+            method = "GET",
+            url = "$LK_BASE/api/profile/menu_counters",
+            headers = mapOf(
+                "Accept" to "application/json",
+                "X-Requested-With" to "XMLHttpRequest",
+                "Cookie" to "lk_etu_ru_session=$lkSess"
+            )
+        )
+        if (preRes.code == 401 || preRes.code == 403) {
+            throw UnauthorizedException("Сессия ЛК ЛЭТИ истекла — перезайдите через ETU ID.")
+        }
+        val xsrfRaw = extractCookie(preRes.setCookies, "XSRF-TOKEN")
+        val headers = mutableMapOf(
+            "Accept" to "application/json",
+            "X-Requested-With" to "XMLHttpRequest",
+            "Origin" to LK_BASE,
+            "Referer" to "$LK_BASE/student"
+        )
+        var cookieStr = "lk_etu_ru_session=$lkSess"
+        if (!xsrfRaw.isNullOrEmpty()) {
+            cookieStr += "; XSRF-TOKEN=$xsrfRaw"
+            val decoded = runCatching { URLDecoder.decode(xsrfRaw, "UTF-8") }.getOrDefault(xsrfRaw)
+            headers["X-XSRF-TOKEN"] = decoded
+        }
+        headers["Cookie"] = cookieStr
+
+        val res = try {
+            httpCall("PATCH", "$LK_BASE$path", headers = headers)
+        } catch (_: ProtocolException) {
+            httpCall(
+                "POST",
+                "$LK_BASE$path",
+                headers = headers + ("X-HTTP-Method-Override" to "PATCH") + ("Content-Type" to "application/json"),
+                body = """{"_method":"PATCH"}"""
+            )
+        }
         if (res.code == 401 || res.code == 403) {
             throw UnauthorizedException("Сессия ЛК ЛЭТИ истекла — перезайдите через ETU ID.")
         }

@@ -16,6 +16,7 @@ actor EtuNativeBackend {
     static let shared = EtuNativeBackend()
 
     private let mobileBase = "https://digital.etu.ru/api/mobile"
+    private let digitalGeneralBase = "https://digital.etu.ru/api/general"
     private let attendanceBase = "https://digital.etu.ru/attendance/api"
     private let idBase = "https://api.id.etu.ru"
     private let idPortalBase = "https://api.id.etu.ru/portal"
@@ -73,6 +74,22 @@ actor EtuNativeBackend {
                 return (200, try await cachedPublicGet(key: "exam:\(grp)", url: "\(mobileBase)/exam?groupNumber=\(enc)"))
             }
 
+            if path == "/api/public/teachers" && m == "GET" {
+                return (200, try await cachedPublicGet(
+                    key: "teachers",
+                    url: "\(digitalGeneralBase)/dicts/teachers?showOnlyHavingLessons=true&semesterSeasonId=current"
+                ))
+            }
+
+            if path == "/api/public/teacher-schedule" && m == "GET" {
+                let tid = queryParam(comps, "teacherId")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if tid.isEmpty || tid.rangeOfCharacter(from: CharacterSet.decimalDigits.inverted) != nil {
+                    return (400, errJSON("Не указан преподаватель"))
+                }
+                let enc = tid.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? tid
+                return (200, try await cachedPublicGet(key: "tsched:\(tid)", url: "\(mobileBase)/schedule?anyTeacherId=\(enc)"))
+            }
+
             if path == "/api/auth/me" && m == "GET" {
                 guard let c = attCookie, !c.isEmpty else {
                     return (401, errJSON("Не авторизован"))
@@ -127,7 +144,7 @@ actor EtuNativeBackend {
             }
 
             if path.hasPrefix("/api/lk/") {
-                return try await handleLK(method: m, path: path, comps: comps)
+                return try await handleLK(method: m, path: path, comps: comps, bodyStr: bodyStr)
             }
 
             if path.hasPrefix("/api/attendance/") {
@@ -274,11 +291,47 @@ actor EtuNativeBackend {
 
     // MARK: - LK Routes
 
-    private func handleLK(method: String, path: String, comps: URLComponents?) async throws -> (Int, String) {
+    private func handleLK(method: String, path: String, comps: URLComponents?, bodyStr: String) async throws -> (Int, String) {
         guard let lk = lkCookie, !lk.isEmpty else {
             throw BackendError.unauthorized("ЛК ЛЭТИ не подключён. Войдите заново через ETU ID.")
         }
+
+        if path == "/api/lk/notifications/read" && method == "POST" {
+            let body = parseDict(bodyStr)
+            let nid = (body["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let target: String
+            if !nid.isEmpty {
+                let enc = nid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? nid
+                target = "/api/profile/notifications/read/\(enc)"
+            } else {
+                target = "/api/profile/notifications/read"
+            }
+            _ = try await lkPatch(path: target, lkCookie: lk)
+            return (200, #"{"ok":true}"#)
+        }
+
         guard method == "GET" else { return (404, errJSON("Неизвестный маршрут")) }
+
+        if path == "/api/lk/notifications" {
+            let raw = try await lkRequest(path: "/api/profile/notifications", lkCookie: lk)
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let notifs: [Any]
+            if trimmed.hasPrefix("[") {
+                notifs = parseArray(trimmed)
+            } else {
+                let obj = parseDict(trimmed)
+                notifs = (obj["notifications"] as? [Any]) ?? (obj["data"] as? [Any]) ?? []
+            }
+            var unread = 0
+            for item in notifs {
+                guard let dict = item as? [String: Any] else { continue }
+                let ra = dict["read_at"]
+                if ra == nil || ra is NSNull || ((ra as? String)?.isEmpty == true) {
+                    unread += 1
+                }
+            }
+            return (200, stringify(["notifications": notifs, "unreadCount": unread]))
+        }
 
         if path == "/api/lk/profile" {
             return (200, try await lkRequest(path: "/api/profile/current", lkCookie: lk))
@@ -664,6 +717,49 @@ actor EtuNativeBackend {
         let res = try await performHTTP(
             session: .shared,
             method: "GET",
+            urlString: "\(lkBase)\(path)",
+            headers: headers
+        )
+        if res.status == 401 || res.status == 403 {
+            throw BackendError.unauthorized("Сессия ЛК ЛЭТИ истекла — перезайдите через ETU ID.")
+        }
+        guard (200..<300).contains(res.status) else {
+            throw BackendError.upstream("LK HTTP \(res.status): \(String(res.body.prefix(200)))")
+        }
+        return res.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "{}" : res.body
+    }
+
+    private func lkPatch(path: String, lkCookie: String) async throws -> String {
+        let preRes = try await performHTTP(
+            session: .shared,
+            method: "GET",
+            urlString: "\(lkBase)/api/profile/menu_counters",
+            headers: [
+                "Accept": "application/json",
+                "X-Requested-With": "XMLHttpRequest",
+                "Cookie": "lk_etu_ru_session=\(lkCookie)"
+            ]
+        )
+        if preRes.status == 401 || preRes.status == 403 {
+            throw BackendError.unauthorized("Сессия ЛК ЛЭТИ истекла — перезайдите через ETU ID.")
+        }
+        let xsrfRaw = extractCookieValue(headers: preRes.setCookies, name: "XSRF-TOKEN")
+        var cookieStr = "lk_etu_ru_session=\(lkCookie)"
+        var headers: [String: String] = [
+            "Accept": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+            "Origin": lkBase,
+            "Referer": "\(lkBase)/student"
+        ]
+        if let xsrfRaw, !xsrfRaw.isEmpty {
+            cookieStr += "; XSRF-TOKEN=\(xsrfRaw)"
+            headers["X-XSRF-TOKEN"] = xsrfRaw.removingPercentEncoding ?? xsrfRaw
+        }
+        headers["Cookie"] = cookieStr
+
+        let res = try await performHTTP(
+            session: .shared,
+            method: "PATCH",
             urlString: "\(lkBase)\(path)",
             headers: headers
         )

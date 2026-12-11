@@ -32,11 +32,15 @@ jobs:
         with:
           gradle-version: "8.7"
 
-      - name: Build Debug APK (signed & ready to install)
+      - name: Verify permanent signing keystore
+        run: |
+          keytool -list -keystore android/app/etupulse-signing.p12 -storetype PKCS12 -storepass etupulse123
+
+      - name: Build Release APK (signed with permanent keystore)
         working-directory: android
         run: |
-          gradle :app:assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk ../EtuPulse.apk
+          gradle :app:assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk ../EtuPulse.apk
           ls -lh ../EtuPulse.apk
 
       - name: Upload Android APK artifact

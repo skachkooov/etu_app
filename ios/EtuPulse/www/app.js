@@ -1,4 +1,5 @@
 const LS_GROUP = "etu_pwa_group";
+const LS_TEACHER = "etu_pwa_teacher";
 const LS_NOTES = "etu_pwa_notes";
 const LS_THEME = "etu_pwa_theme";
 const LS_CACHE = "etu_pwa_cache_";
@@ -6,7 +7,7 @@ const LS_CACHE = "etu_pwa_cache_";
 const state = {
   tab: "today",
   todayFilter: "today", // today | yesterday | week
-  scheduleMode: "lessons", // lessons | exams
+  scheduleMode: "lessons", // lessons | exams | teachers
   scheduleDay: Math.min(etuWeekdayIndex(new Date()), 5),
   scheduleWeekOffset: 0, // 0 = current week
   scheduleShowAllWeeks: false,
@@ -20,6 +21,10 @@ const state = {
   scheduleDays: {},
   exams: [],
 
+  teachers: loadCache("teachers", []),
+  selectedTeacher: loadJSON(LS_TEACHER, null),
+  teacherScheduleDays: {},
+
   weekLessons: [],
   studentStats: [],
   groupStats: null,
@@ -31,6 +36,7 @@ const state = {
   lkGradebook: null,
   lkHostel: null,
   lkScholarships: null,
+  lkNotifications: null,
 
   notes: loadJSON(LS_NOTES, {}),
   theme: localStorage.getItem(LS_THEME) || "auto",
@@ -39,6 +45,8 @@ const state = {
   showAllPacs: false,
   loading: {
     schedule: false,
+    teachers: false,
+    teacherSchedule: false,
     attendance: false,
     stats: false,
     pacs: false,
@@ -319,6 +327,10 @@ async function bootstrap() {
   const cachedSched = loadCache(`sched_${state.groupNumber}`, null);
   if (cachedSched && cachedSched.days) state.scheduleDays = cachedSched.days;
   state.exams = loadCache(`exams_${state.groupNumber}`, []);
+  if (state.selectedTeacher?.id) {
+    const cachedT = loadCache(`tsched_${state.selectedTeacher.id}`, null);
+    if (cachedT) state.teacherScheduleDays = mergeTeacherSchedule(cachedT);
+  }
   render();
 
   await Promise.allSettled([
@@ -373,6 +385,119 @@ async function loadSchedule(groupNum = state.groupNumber) {
   }
 }
 
+async function loadTeachers() {
+  if (state.loading.teachers) return;
+  state.loading.teachers = true;
+  render();
+  try {
+    const raw = await apiFetch("/api/public/teachers");
+    const arr = (Array.isArray(raw) ? raw : []).map((t) => ({
+      id: t.id,
+      initials: t.initials || shortName(t),
+      fullName: [t.surname, t.name, t.midname].filter(Boolean).join(" ").trim() || t.initials || "",
+    }));
+    arr.sort((a, b) => a.fullName.localeCompare(b.fullName, "ru"));
+    state.teachers = arr;
+    saveCache("teachers", arr);
+  } catch (e) {
+    toast(e.message || "Не удалось загрузить список преподавателей", "error");
+  } finally {
+    state.loading.teachers = false;
+    render();
+  }
+}
+
+function mergeTeacherSchedule(rawObj) {
+  const days = {};
+  for (let i = 0; i < 6; i++) {
+    days[String(i)] = { lessons: [] };
+  }
+  const buckets = new Map();
+  for (const [gNum, gData] of Object.entries(rawObj || {})) {
+    const gDays = gData?.days || {};
+    for (let i = 0; i < 6; i++) {
+      const dk = String(i);
+      const lessons = gDays[dk]?.lessons || [];
+      for (const l of lessons) {
+        const key = `${dk}|${l.week || "0"}|${l.start_time || ""}|${l.end_time || ""}|${l.name || ""}|${l.subjectType || ""}|${l.room || ""}`;
+        let item = buckets.get(key);
+        if (!item) {
+          item = { dayKey: dk, lesson: { ...l, groups: [] } };
+          buckets.set(key, item);
+          days[dk].lessons.push(item.lesson);
+        }
+        const label = gData?.group || gNum;
+        if (label && !item.lesson.groups.includes(label)) {
+          item.lesson.groups.push(label);
+        }
+      }
+    }
+  }
+  for (let i = 0; i < 6; i++) {
+    const dk = String(i);
+    days[dk].lessons.forEach((l) => l.groups.sort((a, b) => String(a).localeCompare(String(b), "ru")));
+    days[dk].lessons.sort(
+      (a, b) =>
+        (a.start_time_seconds ?? 0) - (b.start_time_seconds ?? 0) ||
+        String(a.start_time || "").localeCompare(String(b.start_time || ""))
+    );
+  }
+  return days;
+}
+
+async function loadTeacherSchedule(teacher = state.selectedTeacher) {
+  if (!teacher?.id) return;
+  state.loading.teacherSchedule = true;
+  state.errors.teacherSchedule = null;
+  render();
+  try {
+    const raw = await apiFetch(`/api/public/teacher-schedule?teacherId=${encodeURIComponent(teacher.id)}`);
+    saveCache(`tsched_${teacher.id}`, raw);
+    if (state.selectedTeacher?.id === teacher.id) {
+      state.teacherScheduleDays = mergeTeacherSchedule(raw);
+    }
+  } catch (e) {
+    state.errors.teacherSchedule = e.message;
+  } finally {
+    state.loading.teacherSchedule = false;
+    render();
+  }
+}
+
+function selectTeacher(t) {
+  state.selectedTeacher = { id: t.id, initials: t.initials, fullName: t.fullName };
+  localStorage.setItem(LS_TEACHER, JSON.stringify(state.selectedTeacher));
+  const cached = loadCache(`tsched_${t.id}`, null);
+  state.teacherScheduleDays = cached ? mergeTeacherSchedule(cached) : {};
+  loadTeacherSchedule(state.selectedTeacher);
+}
+
+function getGroupTeacherHints() {
+  if (!state.teachers.length) return [];
+  const names = new Set();
+  for (const d of Object.values(state.scheduleDays || {})) {
+    for (const l of d?.lessons || []) {
+      if (l.teacher) names.add(l.teacher.trim());
+      if (l.second_teacher) names.add(l.second_teacher.trim());
+    }
+  }
+  const byFull = new Map();
+  for (const t of state.teachers) {
+    const k = t.fullName.toLowerCase();
+    if (!byFull.has(k)) byFull.set(k, t);
+  }
+  const matched = [];
+  const seenIds = new Set();
+  for (const n of names) {
+    const t = byFull.get(n.toLowerCase());
+    if (t && !seenIds.has(t.id)) {
+      seenIds.add(t.id);
+      matched.push(t);
+    }
+  }
+  return matched.sort((a, b) => a.fullName.localeCompare(b.fullName, "ru")).slice(0, 8);
+}
+
 async function restoreUser() {
   try {
     const data = await apiFetch("/api/auth/me");
@@ -396,18 +521,20 @@ async function restoreUser() {
 
 async function loadLkData(force = false) {
   if (!state.user || !state.lkConnected) return;
-  if (!force && (state.lkGradebook || state.lkHostel)) return;
+  if (!force && (state.lkGradebook || state.lkHostel || state.lkNotifications)) return;
   state.loading.lk = true;
   render();
   try {
-    const [gb, hs, sc] = await Promise.allSettled([
+    const [gb, hs, sc, nf] = await Promise.allSettled([
       apiFetch("/api/lk/gradebook"),
       apiFetch("/api/lk/hostel"),
       apiFetch("/api/lk/scholarships"),
+      apiFetch("/api/lk/notifications"),
     ]);
     if (gb.status === "fulfilled") state.lkGradebook = gb.value;
     if (hs.status === "fulfilled") state.lkHostel = hs.value;
     if (sc.status === "fulfilled") state.lkScholarships = sc.value;
+    if (nf.status === "fulfilled") state.lkNotifications = nf.value;
     if (
       gb.status === "rejected" &&
       gb.reason?.status === 401 &&
@@ -560,6 +687,7 @@ async function logout() {
   state.lkGradebook = null;
   state.lkHostel = null;
   state.lkScholarships = null;
+  state.lkNotifications = null;
   state.weekLessons = [];
   state.studentStats = [];
   state.groupStats = null;
@@ -763,6 +891,19 @@ async function openLeaderMarkSheet(lesson, readOnly = false) {
     };
   }
 
+  const lessonDay = ymdLocal(new Date(lesson.start));
+  const lessonStartMs = new Date(lesson.start).getTime();
+  const prevLesson = !readOnly
+    ? state.weekLessons
+        .filter(
+          (x) =>
+            String(x.id) !== String(lesson.id) &&
+            ymdLocal(new Date(x.start)) === lessonDay &&
+            new Date(x.start).getTime() < lessonStartMs
+        )
+        .sort((a, b) => new Date(b.start) - new Date(a.start))[0] || null
+    : null;
+
   const body = document.getElementById("sheet-body");
   body.innerHTML = `
     ${
@@ -776,7 +917,8 @@ async function openLeaderMarkSheet(lesson, readOnly = false) {
       ${
         readOnly
           ? ""
-          : `${hasHints ? `<button class="btn btn-soft btn-sm" id="lm-hints" type="button" title="Выделить тех, кого отметил преподаватель или СКУД">П / СКУД</button>` : ""}
+          : `${prevLesson ? `<button class="btn btn-soft btn-sm" id="lm-prev" type="button" title="Скопировать отметки с пары ${esc(formatTime(prevLesson.start))}">Как на прошлой</button>` : ""}
+             ${hasHints ? `<button class="btn btn-soft btn-sm" id="lm-hints" type="button" title="Выделить тех, кого отметил преподаватель или СКУД">П / СКУД</button>` : ""}
              <button class="btn btn-soft btn-sm" id="lm-all" type="button">Все</button>
              <button class="btn btn-soft btn-sm" id="lm-none" type="button">Сброс</button>`
       }
@@ -830,6 +972,34 @@ async function openLeaderMarkSheet(lesson, readOnly = false) {
     renderRows();
   };
   if (!readOnly) {
+    if (document.getElementById("lm-prev") && prevLesson) {
+      document.getElementById("lm-prev").onclick = async () => {
+        const prevBtn = document.getElementById("lm-prev");
+        prevBtn.disabled = true;
+        try {
+          const prevResp = await apiFetch(`/api/attendance/leader/${encodeURIComponent(prevLesson.id)}`);
+          const prevSet = new Set(
+            (prevResp.users || []).filter((u) => u.groupLeaderReported && u.user?.id).map((u) => u.user.id)
+          );
+          let copied = 0;
+          students.forEach((s) => {
+            const mark = !!(s.user?.id && prevSet.has(s.user.id));
+            s.groupLeaderReported = mark;
+            if (mark) copied++;
+          });
+          renderRows();
+          if (copied > 0) {
+            toast(`Скопировано с пары ${formatTime(prevLesson.start)} (${copied} чел.)`, "success");
+          } else {
+            toast(`На паре ${formatTime(prevLesson.start)} никто не отмечен`);
+          }
+        } catch (err) {
+          toast(err.message || "Не удалось загрузить прошлую пару", "error");
+        } finally {
+          prevBtn.disabled = false;
+        }
+      };
+    }
     if (document.getElementById("lm-hints")) {
       document.getElementById("lm-hints").onclick = () => {
         let matched = 0;
@@ -1078,12 +1248,130 @@ function openGroupPickerSheet() {
   });
 }
 
+async function openTeacherPickerSheet() {
+  let query = "";
+
+  openSheet("Выбор преподавателя", (body) => {
+    body.innerHTML = `
+      <input class="input" id="tp-search" type="search" placeholder="Фамилия или имя (например, Пыко)" value="" />
+      <div id="tp-quick"></div>
+      <div id="tp-list" class="sheet-scroll-list"></div>
+    `;
+
+    function drawList() {
+      const q = query.trim().toLowerCase();
+      const quickEl = document.getElementById("tp-quick");
+      const listEl = document.getElementById("tp-list");
+      if (!listEl) return;
+
+      if (!state.teachers.length && state.loading.teachers) {
+        if (quickEl) quickEl.innerHTML = "";
+        listEl.innerHTML = `<div class="center muted" style="padding:24px;">Загружаем список преподавателей...</div>`;
+        return;
+      }
+
+      const hints = !q ? getGroupTeacherHints() : [];
+      if (quickEl) {
+        quickEl.innerHTML = hints.length
+          ? `<div class="small muted">Преподаватели группы ${esc(state.groupNumber)}</div>
+             <div class="teacher-quick-chips">
+               ${hints
+                 .map(
+                   (t) =>
+                     `<button class="year-chip ${state.selectedTeacher?.id === t.id ? "active" : ""}" type="button" data-tid="${t.id}">${esc(t.initials)}</button>`
+                 )
+                 .join("")}
+             </div>`
+          : "";
+        quickEl.querySelectorAll("[data-tid]").forEach((btn) => {
+          btn.onclick = () => {
+            const t = state.teachers.find((x) => x.id === Number(btn.dataset.tid));
+            if (t) {
+              closeSheet();
+              selectTeacher(t);
+            }
+          };
+        });
+      }
+
+      const filtered = state.teachers.filter(
+        (t) => !q || t.fullName.toLowerCase().includes(q) || t.initials.toLowerCase().includes(q)
+      );
+      const shown = filtered.slice(0, 80);
+
+      listEl.innerHTML = !shown.length
+        ? `<div class="center muted" style="padding:20px;">Преподаватели не найдены</div>`
+        : `<div class="card" style="padding:4px 12px;">
+            ${shown
+              .map(
+                (t) => `
+              <div class="list-item tp-row" data-tid="${t.id}" style="cursor:pointer;">
+                <div style="min-width:0;">
+                  <div style="font-size:14px;font-weight:700;">${esc(t.fullName)}</div>
+                  <div class="small muted">${esc(t.initials)}</div>
+                </div>
+                ${state.selectedTeacher?.id === t.id ? `<span class="pill pill-blue">Выбран</span>` : `<span class="small muted">›</span>`}
+              </div>
+            `
+              )
+              .join("")}
+           </div>` +
+          (filtered.length > 80
+            ? `<div class="small muted center" style="padding:8px 0;">Показано 80 из ${filtered.length} — уточните фамилию</div>`
+            : "");
+
+      listEl.querySelectorAll(".tp-row").forEach((row) => {
+        row.onclick = () => {
+          const t = state.teachers.find((x) => x.id === Number(row.dataset.tid));
+          if (t) {
+            closeSheet();
+            selectTeacher(t);
+          }
+        };
+      });
+    }
+
+    document.getElementById("tp-search").oninput = (e) => {
+      query = e.target.value;
+      drawList();
+    };
+    drawList();
+
+    if (!state.teachers.length) {
+      loadTeachers().then(() => drawList());
+    }
+  });
+}
+
 // --- Rendering ---
+
+function unreadNotificationsCount() {
+  const list = state.lkNotifications?.notifications || [];
+  return list.filter((n) => !n.read_at).length;
+}
 
 function render() {
   document.querySelectorAll(".tab-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === state.tab);
   });
+
+  const profileIcon = document.querySelector('.tab-btn[data-tab="profile"] .tab-icon');
+  if (profileIcon) {
+    const oldBadge = profileIcon.querySelector(".tab-badge");
+    const unread = state.user ? unreadNotificationsCount() : 0;
+    if (unread > 0) {
+      if (oldBadge) {
+        oldBadge.textContent = unread > 99 ? "99+" : String(unread);
+      } else {
+        const sp = document.createElement("span");
+        sp.className = "tab-badge";
+        sp.textContent = unread > 99 ? "99+" : String(unread);
+        profileIcon.appendChild(sp);
+      }
+    } else if (oldBadge) {
+      oldBadge.remove();
+    }
+  }
 
   const titleEl = document.getElementById("header-title");
   const subEl = document.getElementById("header-subtitle");
@@ -1102,9 +1390,17 @@ function render() {
   } else if (state.tab === "schedule") {
     const wm = getWeekMeta(state.scheduleWeekOffset);
     titleEl.textContent = "Расписание";
-    subEl.textContent = `Неделя ${wm.weekNumber} (${wm.parity}-я) • гр. ${state.groupNumber}`;
-    actionsEl.innerHTML = `<button class="btn btn-soft btn-sm" id="hdr-grp">Гр. ${esc(state.groupNumber)} ▾</button>`;
-    document.getElementById("hdr-grp").onclick = () => openGroupPickerSheet();
+    if (state.scheduleMode === "teachers") {
+      subEl.textContent = state.selectedTeacher
+        ? `Неделя ${wm.weekNumber} (${wm.parity}-я) • ${state.selectedTeacher.initials}`
+        : "Поиск расписания преподавателя";
+      actionsEl.innerHTML = `<button class="btn btn-soft btn-sm" id="hdr-teach">${state.selectedTeacher ? esc(state.selectedTeacher.initials) : "Преподаватель"} ▾</button>`;
+      document.getElementById("hdr-teach").onclick = () => openTeacherPickerSheet();
+    } else {
+      subEl.textContent = `Неделя ${wm.weekNumber} (${wm.parity}-я) • гр. ${state.groupNumber}`;
+      actionsEl.innerHTML = `<button class="btn btn-soft btn-sm" id="hdr-grp">Гр. ${esc(state.groupNumber)} ▾</button>`;
+      document.getElementById("hdr-grp").onclick = () => openGroupPickerSheet();
+    }
     renderSchedule(main);
   } else if (state.tab === "stats") {
     titleEl.textContent = "Статистика";
@@ -1352,10 +1648,17 @@ function attendanceCardHtml(l, isCurrent) {
   `;
 }
 
-function publicLessonCardHtml(l, dayIdx) {
-  const noteKey = `pub|${dayIdx}|${l.start_time}|${l.name}|${l.subjectType || ""}`;
+function publicLessonCardHtml(l, dayIdx, opts = {}) {
+  const isTeacher = !!opts.isTeacherView;
+  const noteKey = isTeacher
+    ? `tpub|${state.selectedTeacher?.id || "0"}|${dayIdx}|${l.start_time}|${l.name}|${l.subjectType || ""}`
+    : `pub|${dayIdx}|${l.start_time}|${l.name}|${l.subjectType || ""}`;
   const note = getNote(noteKey);
-  const teachers = [l.teacher, l.second_teacher].filter(Boolean).join(", ");
+  const subInfo = isTeacher
+    ? (l.groups || []).length
+      ? `Группы: ${l.groups.join(", ")}`
+      : ""
+    : [l.teacher, l.second_teacher].filter(Boolean).join(", ");
   const sm = subjectMeta(l.subjectType);
 
   return `
@@ -1372,7 +1675,7 @@ function publicLessonCardHtml(l, dayIdx) {
             ${l.room ? `<span class="small muted">ауд. ${esc(l.room)}</span>` : ""}
           </div>
           <div class="lesson-title">${esc(l.name)}</div>
-          ${teachers ? `<div class="lesson-sub">${esc(teachers)}</div>` : ""}
+          ${subInfo ? `<div class="lesson-sub">${esc(subInfo)}</div>` : ""}
           ${l.comment ? `<div class="small muted" style="margin-top:4px;">${esc(l.comment)}</div>` : ""}
         </div>
       </div>
@@ -1381,7 +1684,7 @@ function publicLessonCardHtml(l, dayIdx) {
         ${note.answeredTeacher ? `<span class="pill pill-green">✋ Ответил</span>` : ""}
         ${note.hasDebt ? `<span class="pill pill-orange">⚠️ Долг</span>` : ""}
         <span class="spacer"></span>
-        <button class="icon-btn" type="button" data-note-key="${esc(noteKey)}" data-note-title="${esc(l.name)}" data-note-sub="${esc(l.start_time + "–" + l.end_time + (teachers ? " • " + teachers : ""))}">
+        <button class="icon-btn" type="button" data-note-key="${esc(noteKey)}" data-note-title="${esc(l.name)}" data-note-sub="${esc(l.start_time + "–" + l.end_time + (subInfo ? " • " + subInfo : ""))}">
           ${note.comment || note.answeredTeacher || note.hasDebt || note.attendedSelf ? "📝" : "✏️"}
         </button>
       </div>
@@ -1395,6 +1698,7 @@ function renderSchedule(main) {
     <div class="segmented">
       <button class="seg-btn ${state.scheduleMode === "lessons" ? "active" : ""}" data-sm="lessons">Пары</button>
       <button class="seg-btn ${state.scheduleMode === "exams" ? "active" : ""}" data-sm="exams">Экзамены (${state.exams.length})</button>
+      <button class="seg-btn ${state.scheduleMode === "teachers" ? "active" : ""}" data-sm="teachers">Преподаватели</button>
     </div>
   `;
 
@@ -1443,6 +1747,153 @@ function renderSchedule(main) {
         render();
       };
     });
+    return;
+  }
+
+  if (state.scheduleMode === "teachers") {
+    if (!state.teachers.length && !state.loading.teachers) {
+      loadTeachers();
+    }
+    if (!state.selectedTeacher) {
+      const hints = getGroupTeacherHints();
+      main.innerHTML = `
+        ${modeSeg}
+        <div class="card">
+          <div style="font-weight:700;font-size:16px;">Расписание преподавателей</div>
+          <p class="small muted" style="margin:6px 0 12px;">
+            Найдите любого преподавателя ЛЭТИ и посмотрите его пары по дням, неделям, группам и аудиториям.
+          </p>
+          <button class="btn btn-primary btn-full" id="ts-open-picker" type="button">
+            ${state.loading.teachers ? "Загружаем список..." : "🔍 Выбрать преподавателя"}
+          </button>
+          ${
+            hints.length
+              ? `<div class="small muted" style="margin-top:12px;">Преподаватели вашей группы (${esc(state.groupNumber)}):</div>
+                 <div class="teacher-quick-chips">
+                   ${hints
+                     .map(
+                       (t) =>
+                         `<button class="year-chip" type="button" data-qtid="${t.id}">${esc(t.initials)}</button>`
+                     )
+                     .join("")}
+                 </div>`
+              : ""
+          }
+        </div>
+      `;
+      main.querySelectorAll("[data-sm]").forEach((b) => {
+        b.onclick = () => {
+          state.scheduleMode = b.dataset.sm;
+          render();
+        };
+      });
+      document.getElementById("ts-open-picker").onclick = () => openTeacherPickerSheet();
+      main.querySelectorAll("[data-qtid]").forEach((btn) => {
+        btn.onclick = () => {
+          const t = state.teachers.find((x) => x.id === Number(btn.dataset.qtid));
+          if (t) selectTeacher(t);
+        };
+      });
+      return;
+    }
+
+    if (!Object.keys(state.teacherScheduleDays).length && !state.loading.teacherSchedule && !state.errors.teacherSchedule) {
+      loadTeacherSchedule(state.selectedTeacher);
+    }
+
+    const wm = getWeekMeta(state.scheduleWeekOffset);
+    const activeWeek = state.scheduleShowAllWeeks ? "all" : wm.parity;
+    const weekNav = `
+      <div class="week-nav">
+        <button class="icon-btn" id="wk-prev" type="button" aria-label="Предыдущая неделя">‹</button>
+        <div class="week-nav-center">
+          <div class="week-nav-title">Неделя ${wm.weekNumber} • ${wm.parity}-я (${wm.parity === "1" ? "нечёт" : "чёт"})</div>
+          <div class="week-nav-sub">${esc(wm.rangeText)}</div>
+        </div>
+        ${state.scheduleWeekOffset !== 0 ? `<button class="btn btn-soft btn-sm" id="wk-today" type="button">Сегодня</button>` : ""}
+        <button class="btn ${state.scheduleShowAllWeeks ? "btn-primary" : "btn-soft"} btn-sm" id="wk-all" type="button">Все</button>
+        <button class="icon-btn" id="wk-next" type="button" aria-label="Следующая неделя">›</button>
+      </div>
+    `;
+
+    const todayYmd = ymdLocal(new Date());
+    const days = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб"];
+    const dayStrip = `
+      <div class="day-strip">
+        ${days
+          .map((lbl, idx) => {
+            const d = wm.dates[idx];
+            const isToday = ymdLocal(d) === todayYmd;
+            return `
+          <button class="day-pill ${state.scheduleDay === idx ? "active" : ""} ${isToday ? "today" : ""}" data-day="${idx}" type="button">
+            <span>${lbl}</span>
+            <span class="day-num">${d.getDate()}</span>
+            <span class="day-dot"></span>
+          </button>
+        `;
+          })
+          .join("")}
+      </div>
+    `;
+
+    const dayKey = String(state.scheduleDay);
+    const raw = state.teacherScheduleDays[dayKey]?.lessons || [];
+    const filtered = raw.filter((l) => activeWeek === "all" || !l.week || l.week === activeWeek || l.week === "0");
+
+    main.innerHTML = `
+      ${modeSeg}
+      <div class="card" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 14px;">
+        <div style="min-width:0;">
+          <div class="small muted">Преподаватель</div>
+          <div style="font-weight:700;font-size:14px;">${esc(state.selectedTeacher.fullName || state.selectedTeacher.initials)}</div>
+        </div>
+        <button class="btn btn-soft btn-sm" id="ts-change-btn" type="button">Сменить</button>
+      </div>
+      ${weekNav}
+      ${dayStrip}
+      ${state.errors.teacherSchedule ? `<div class="error-box">${esc(state.errors.teacherSchedule)}</div>` : ""}
+      ${
+        state.loading.teacherSchedule && !raw.length
+          ? `<div class="card center muted">Загружаем расписание преподавателя...</div>`
+          : filtered.length
+          ? filtered.map((l) => publicLessonCardHtml(l, dayKey, { isTeacherView: true })).join("")
+          : `<div class="card center muted">В этот день пар у преподавателя нет</div>`
+      }
+    `;
+
+    main.querySelectorAll("[data-sm]").forEach((b) => {
+      b.onclick = () => {
+        state.scheduleMode = b.dataset.sm;
+        render();
+      };
+    });
+    document.getElementById("ts-change-btn").onclick = () => openTeacherPickerSheet();
+    document.getElementById("wk-prev").onclick = () => {
+      state.scheduleWeekOffset -= 1;
+      render();
+    };
+    document.getElementById("wk-next").onclick = () => {
+      state.scheduleWeekOffset += 1;
+      render();
+    };
+    if (document.getElementById("wk-today")) {
+      document.getElementById("wk-today").onclick = () => {
+        state.scheduleWeekOffset = 0;
+        state.scheduleDay = Math.min(etuWeekdayIndex(new Date()), 5);
+        render();
+      };
+    }
+    document.getElementById("wk-all").onclick = () => {
+      state.scheduleShowAllWeeks = !state.scheduleShowAllWeeks;
+      render();
+    };
+    main.querySelectorAll("[data-day]").forEach((b) => {
+      b.onclick = () => {
+        state.scheduleDay = Number(b.dataset.day);
+        render();
+      };
+    });
+    bindNoteButtons(main);
     return;
   }
 
@@ -2143,6 +2594,154 @@ async function openScholarshipsSheet() {
   `;
 }
 
+function formatNotificationText(html) {
+  if (!html) return "";
+  const normalized = String(html)
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/p>\s*<p[^>]*>/gi, "\n\n")
+    .replace(/<\/(p|div|li)>/gi, "\n");
+  try {
+    const doc = new DOMParser().parseFromString(normalized, "text/html");
+    return (doc.body.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
+  } catch {
+    return normalized.replace(/<[^>]+>/g, "").trim();
+  }
+}
+
+function safeLkUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  if (/^https?:\/\//i.test(s)) return s;
+  if (s.startsWith("/")) return `https://lk.etu.ru${s}`;
+  return null;
+}
+
+async function openNotificationsSheet() {
+  openSheet("Уведомления ЛК", (body) => {
+    body.innerHTML = `<div class="center muted" style="padding:24px;">Загружаем уведомления...</div>`;
+  });
+  if (!state.lkNotifications) {
+    try {
+      state.lkNotifications = await apiFetch("/api/lk/notifications");
+    } catch (e) {
+      document.getElementById("sheet-body").innerHTML = `<div class="error-box">${esc(e.message)}</div>`;
+      return;
+    }
+  }
+
+  const body = document.getElementById("sheet-body");
+  const rightEl = document.getElementById("sheet-right-action");
+
+  function draw() {
+    const list = (state.lkNotifications?.notifications || []).slice();
+    const unread = list.filter((n) => !n.read_at);
+    const read = list.filter((n) => !!n.read_at);
+
+    if (rightEl) {
+      rightEl.innerHTML = unread.length
+        ? `<button class="sheet-text-btn" id="nf-read-all" type="button" style="font-weight:700;">Прочитать все</button>`
+        : "";
+      const allBtn = document.getElementById("nf-read-all");
+      if (allBtn) {
+        allBtn.onclick = async () => {
+          allBtn.disabled = true;
+          try {
+            await apiFetch("/api/lk/notifications/read", { method: "POST", body: "{}" });
+            const nowIso = new Date().toISOString();
+            list.forEach((n) => {
+              if (!n.read_at) n.read_at = nowIso;
+            });
+            state.lkNotifications.unreadCount = 0;
+            toast("Все уведомления прочитаны", "success");
+            draw();
+            render();
+          } catch (e) {
+            toast(e.message || "Не удалось отметить прочитанными", "error");
+            allBtn.disabled = false;
+          }
+        };
+      }
+    }
+
+    function renderNotifCard(n) {
+      const inner = n.notification || {};
+      const data = inner.data || {};
+      const title = data.title || inner.title || "Уведомление";
+      const desc = formatNotificationText(data.description || inner.description || "");
+      const dt = inner.created_at || n.created_at || "";
+      const isUnread = !n.read_at;
+      const buttons = Array.isArray(inner.buttons) ? inner.buttons : [];
+      const isAction = inner.type === "action" && isUnread;
+
+      return `
+        <div class="card notif-card ${isUnread ? "notif-unread" : ""}">
+          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;">
+            <div style="font-weight:700;font-size:14px;${isUnread ? "" : "color:var(--text-sec);"}">${esc(title)}</div>
+            ${isUnread ? `<span class="pill pill-blue" style="flex-shrink:0;">Новое</span>` : ""}
+          </div>
+          ${desc ? `<div class="small" style="margin-top:6px;white-space:pre-wrap;line-height:1.4;">${esc(desc)}</div>` : ""}
+          ${dt ? `<div class="small muted" style="margin-top:6px;">${esc(formatDateTime(dt))}</div>` : ""}
+          ${
+            buttons.length || isAction
+              ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">
+                  ${buttons
+                    .map((b) => {
+                      const href = safeLkUrl(b.url);
+                      return href
+                        ? `<a class="btn btn-soft btn-sm" href="${esc(href)}" target="_blank" rel="noopener" style="text-decoration:none;">${esc(b.title || "Открыть")} ↗</a>`
+                        : "";
+                    })
+                    .join("")}
+                  ${isAction ? `<button class="btn btn-primary btn-sm nf-confirm" type="button" data-nid="${esc(n.id)}">Подтвердить</button>` : ""}
+                </div>`
+              : ""
+          }
+        </div>
+      `;
+    }
+
+    body.innerHTML = !list.length
+      ? `<div class="card center muted">Уведомлений нет</div>`
+      : `<div class="sheet-scroll-list">
+          ${
+            unread.length
+              ? `<div class="small muted" style="font-weight:700;">Новые (${unread.length})</div>` +
+                unread.map(renderNotifCard).join("")
+              : ""
+          }
+          ${
+            read.length
+              ? `<div class="small muted" style="font-weight:700;margin-top:${unread.length ? "10px" : "0"};">Прочитанные (${read.length})</div>` +
+                read.map(renderNotifCard).join("")
+              : ""
+          }
+        </div>`;
+
+    body.querySelectorAll(".nf-confirm").forEach((btn) => {
+      btn.onclick = async () => {
+        const nid = btn.dataset.nid;
+        btn.disabled = true;
+        try {
+          await apiFetch("/api/lk/notifications/read", {
+            method: "POST",
+            body: JSON.stringify({ id: nid }),
+          });
+          const item = list.find((x) => String(x.id) === String(nid));
+          if (item) item.read_at = new Date().toISOString();
+          state.lkNotifications.unreadCount = list.filter((x) => !x.read_at).length;
+          toast("Подтверждено", "success");
+          draw();
+          render();
+        } catch (e) {
+          toast(e.message || "Не удалось подтвердить", "error");
+          btn.disabled = false;
+        }
+      };
+    });
+  }
+  draw();
+}
+
 function renderProfile(main) {
   const isStandalone =
     isNativeApp() || window.navigator.standalone === true || window.matchMedia("(display-mode: standalone)").matches;
@@ -2193,13 +2792,15 @@ function renderProfile(main) {
         </div>
       `;
     } else {
-      if (!state.lkGradebook && !state.lkHostel && !state.loading.lk) {
+      if (!state.lkGradebook && !state.lkHostel && !state.lkNotifications && !state.loading.lk) {
         loadLkData();
       }
       const gpaInfo = state.lkGradebook ? computeGpa(state.lkGradebook.grades) : null;
       const hostelList = state.lkHostel?.contracts || [];
       const firstHostel = hostelList[0];
       const schList = state.lkScholarships?.scholarships || [];
+      const notifList = state.lkNotifications?.notifications || [];
+      const notifUnread = unreadNotificationsCount();
 
       lkHtml = `
         <div class="section-label">
@@ -2222,16 +2823,25 @@ function renderProfile(main) {
               ${firstHostel ? `Общ. ${firstHostel.dormitory || firstHostel.hostel_number || ""}, к. ${firstHostel.room || firstHostel.hostel_room || ""}` : "Договор и баланс"}
             </div>
           </button>
+          <button class="lk-tile" id="lk-tile-notif" type="button" ${!schList.length ? `style="grid-column:1 / -1;"` : ""}>
+            <div class="lk-tile-head"><span>🔔 Уведомления</span><span>›</span></div>
+            <div class="lk-tile-val" style="${notifUnread > 0 ? "color:var(--blue);" : ""}">
+              ${state.lkNotifications ? (notifUnread > 0 ? `${notifUnread} новых` : notifList.length) : state.loading.lk ? "..." : "—"}
+            </div>
+            <div class="lk-tile-sub">
+              ${state.lkNotifications ? (notifUnread > 0 ? `Всего сообщений: ${notifList.length}` : notifList.length ? "Все прочитаны" : "Новых сообщений нет") : "Оповещения из ЛК ЛЭТИ"}
+            </div>
+          </button>
+          ${
+            schList.length
+              ? `<button class="lk-tile" id="lk-tile-sch" type="button">
+                  <div class="lk-tile-head"><span>💳 Стипендия</span><span>›</span></div>
+                  <div class="lk-tile-val" style="color:var(--green);">${esc(schList[0].sum ?? 0)} ₽</div>
+                  <div class="lk-tile-sub">${esc(schList[0].title || schList[0].name || "Назначенная выплата")}</div>
+                </button>`
+              : ""
+          }
         </div>
-        ${
-          schList.length
-            ? `<button class="lk-tile" id="lk-tile-sch" type="button" style="width:100%;">
-                <div class="lk-tile-head"><span>💳 Стипендия</span><span>›</span></div>
-                <div class="lk-tile-val" style="color:var(--green);">${esc(schList[0].sum ?? 0)} ₽</div>
-                <div class="lk-tile-sub">${esc(schList[0].title || schList[0].name || "Назначенная выплата")}</div>
-              </button>`
-            : ""
-        }
       `;
     }
   }
@@ -2318,6 +2928,7 @@ function renderProfile(main) {
   if (document.getElementById("pr-lk-ref")) document.getElementById("pr-lk-ref").onclick = () => loadLkData(true);
   if (document.getElementById("lk-tile-gb")) document.getElementById("lk-tile-gb").onclick = () => openGradebookSheet();
   if (document.getElementById("lk-tile-hostel")) document.getElementById("lk-tile-hostel").onclick = () => openHostelSheet();
+  if (document.getElementById("lk-tile-notif")) document.getElementById("lk-tile-notif").onclick = () => openNotificationsSheet();
   if (document.getElementById("lk-tile-sch")) document.getElementById("lk-tile-sch").onclick = () => openScholarshipsSheet();
   if (document.getElementById("pr-logout")) document.getElementById("pr-logout").onclick = () => logout();
   if (document.getElementById("pr-pacs-ref")) document.getElementById("pr-pacs-ref").onclick = () => loadPacs();
