@@ -1,4 +1,5 @@
 import datetime
+import html as html_lib
 import http.cookiejar
 import json
 import mimetypes
@@ -26,8 +27,12 @@ LK_BASE = "https://lk.etu.ru"
 
 PUBLIC_CACHE = {}
 GROUP_STATS_CACHE = {}
+CANTEEN_CACHE = None
 CACHE_TTL_SECONDS = 300
 GROUP_STATS_TTL_SECONDS = 60
+CANTEEN_TTL_SECONDS = 1800
+CANTEEN_MAIN_URL = "http://latte.tvstend.ru/reklama"
+CANTEEN_DRINKS_URL = "http://latte.tvstend.ru/china4"
 
 
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -675,6 +680,187 @@ def lk_fetch_file(url, lk_cookie, max_bytes=20 * 1024 * 1024):
     return payload
 
 
+def _clean_html_text(fragment):
+    no_tags = re.sub(r"<[^>]+>", " ", str(fragment or ""))
+    text = html_lib.unescape(no_tags)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _extract_div_blocks(src, start_marker_re):
+    blocks = []
+    for m in start_marker_re.finditer(src):
+        pos = m.start()
+        depth = 0
+        cursor = pos
+        end_pos = len(src)
+        while cursor < len(src):
+            nxt = re.search(r"<(/?)div\b[^>]*>", src[cursor:], flags=re.I)
+            if not nxt:
+                break
+            if nxt.group(1) == "/":
+                depth -= 1
+                if depth <= 0:
+                    end_pos = cursor + nxt.end()
+                    break
+            else:
+                depth += 1
+            cursor += nxt.end()
+        blocks.append((pos, src[pos:end_pos]))
+    return blocks
+
+
+def parse_tvstend_html(html_text, screen_key, default_cat):
+    src = re.sub(r"<!--.*?-->", " ", str(html_text or ""), flags=re.S)
+    src = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", src, flags=re.S | re.I)
+
+    tokens = []
+    for hm in re.finditer(r"<h4([^>]*)>(.*?)</h4>", src, flags=re.S | re.I):
+        attrs = hm.group(1) or ""
+        if re.search(r"\beng\b", attrs, flags=re.I):
+            continue
+        title = _clean_html_text(hm.group(2))
+        if title:
+            tokens.append((hm.start(), "cat", title))
+
+    bludo_re = re.compile(r'<div\b[^>]*class=["\'][^"\']*\bbludo\b[^"\']*["\'][^>]*>', flags=re.I)
+    for pos, block in _extract_div_blocks(src, bludo_re):
+        tokens.append((pos, "item", block))
+
+    tokens.sort(key=lambda t: t[0])
+    cat_map = {}
+    cat_order = []
+    current_cat = default_cat
+
+    def get_cat(title):
+        if title not in cat_map:
+            cat_map[title] = {
+                "id": f"{screen_key}_{len(cat_order)}",
+                "screen": screen_key,
+                "title": title,
+                "items": [],
+                "_seen": set(),
+            }
+            cat_order.append(title)
+        return cat_map[title]
+
+    for _, kind, val in tokens:
+        if kind == "cat":
+            current_cat = val
+            continue
+        block = val
+        name_m = re.search(r"<h2[^>]*>(.*?)</h2>", block, flags=re.S | re.I)
+        name = _clean_html_text(name_m.group(1)) if name_m else ""
+        if not name:
+            name_wrap = re.search(r'<div\b[^>]*class=["\'][^"\']*\bname\b[^"\']*["\'][^>]*>(.*?)</div>', block, flags=re.S | re.I)
+            if name_wrap:
+                name = _clean_html_text(re.sub(r"<p\b[^>]*>.*?</p>", " ", name_wrap.group(1), flags=re.S | re.I))
+        if not name or name.lower() == "нет данных":
+            continue
+
+        desc = ""
+        p_m = re.search(r"<p\b[^>]*>(.*?)</p>", block, flags=re.S | re.I)
+        if p_m:
+            desc = _clean_html_text(p_m.group(1))
+            if desc.lower() == name.lower():
+                desc = ""
+
+        weight = ""
+        w_m = re.search(r'class=["\'][^"\']*\b(?:massa|gr)\b[^"\']*["\'][^>]*>(.*?)</div>', block, flags=re.S | re.I)
+        if w_m:
+            weight = _clean_html_text(w_m.group(1))
+
+        kcal = ""
+        k_m = re.search(r'class=["\'][^"\']*\bkalor\b[^"\']*["\'][^>]*>(.*?)</div>', block, flags=re.S | re.I)
+        if k_m:
+            kcal = _clean_html_text(k_m.group(1))
+
+        price = ""
+        pr_m = re.search(r"<h3[^>]*>(.*?)</h3>", block, flags=re.S | re.I)
+        if pr_m:
+            price = _clean_html_text(pr_m.group(1))
+        if not price:
+            cen_m = re.search(r'class=["\'][^"\']*\b(?:price|price-qr|cen)\b[^"\']*["\'][^>]*>(.*?)</', block, flags=re.S | re.I)
+            if cen_m:
+                price = _clean_html_text(cen_m.group(1))
+
+        cat = get_cat(current_cat)
+        dedup_key = f"{name.lower()}|{price}"
+        if dedup_key in cat["_seen"]:
+            continue
+        cat["_seen"].add(dedup_key)
+        cat["items"].append({
+            "name": name,
+            "desc": desc,
+            "weight": weight,
+            "kcal": kcal,
+            "price": price,
+        })
+
+    out = []
+    for title in cat_order:
+        c = cat_map[title]
+        if c["items"]:
+            c.pop("_seen", None)
+            out.append(c)
+    return out
+
+
+def fetch_canteen_menu(force=False):
+    global CANTEEN_CACHE
+    now = time.time()
+    if not force and CANTEEN_CACHE and (now - CANTEEN_CACHE[0]) < CANTEEN_TTL_SECONDS:
+        res = dict(CANTEEN_CACHE[1])
+        res["cached"] = True
+        res["stale"] = False
+        return res
+
+    screens = [
+        ("main", CANTEEN_MAIN_URL, "Основное меню"),
+        ("drinks", CANTEEN_DRINKS_URL, "Напитки"),
+    ]
+    categories = []
+    success_count = 0
+    for skey, url, default_cat in screens:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "EtuPulse/1.0", "Accept": "text/html"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                raw_html = r.read().decode("utf-8", errors="ignore")
+            success_count += 1
+            categories.extend(parse_tvstend_html(raw_html, skey, default_cat))
+        except Exception:
+            pass
+
+    if success_count == 0 and CANTEEN_CACHE:
+        res = dict(CANTEEN_CACHE[1])
+        res["cached"] = True
+        res["stale"] = True
+        res["note"] = "Табло временно недоступно — показано меню из последнего кэша."
+        return res
+
+    updated_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    offline = success_count == 0
+    note = ""
+    if offline:
+        note = "Табло буфета временно недоступно."
+    elif not categories:
+        note = "На онлайн-табло буфета сейчас нет активного меню — обычно оно отображается в рабочие часы."
+
+    payload = {
+        "updatedAt": updated_at,
+        "cached": False,
+        "stale": False,
+        "empty": len(categories) == 0,
+        "offline": offline,
+        "note": note,
+        "sourceUrl": "http://latte.tvstend.ru/",
+        "fallbackUrls": {"main": CANTEEN_MAIN_URL, "drinks": CANTEEN_DRINKS_URL},
+        "categories": categories,
+    }
+    if not offline:
+        CANTEEN_CACHE = (now, payload)
+    return payload
+
+
 def get_group_stats_cached(cookie, group_id):
     key = (hash(cookie), str(group_id))
     now = time.time()
@@ -884,6 +1070,12 @@ class EtuPulseHandler(BaseHTTPRequestHandler):
                     return
                 week_str = week_raw if week_raw in ("1", "2") else "1"
                 data = build_free_rooms(int(day_raw), week_str)
+                self.send_json(200, data)
+                return
+
+            if path == "/api/canteen/menu":
+                force = (qs.get("force") or ["0"])[0] == "1"
+                data = fetch_canteen_menu(force=force)
                 self.send_json(200, data)
                 return
 

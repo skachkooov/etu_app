@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.text.Html
 import android.util.Base64
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
@@ -25,6 +26,7 @@ import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.time.Instant
 import java.time.LocalDate
 import java.util.concurrent.ConcurrentHashMap
 
@@ -40,14 +42,19 @@ class EtuBackend(
         private const val ID_BASE = "https://api.id.etu.ru"
         private const val ID_PORTAL_BASE = "https://api.id.etu.ru/portal"
         private const val LK_BASE = "https://lk.etu.ru"
+        private const val CANTEEN_MAIN_URL = "http://latte.tvstend.ru/reklama"
+        private const val CANTEEN_DRINKS_URL = "http://latte.tvstend.ru/china4"
         private const val CACHE_TTL_MS = 300_000L
         private const val GROUP_STATS_TTL_MS = 60_000L
+        private const val CANTEEN_TTL_MS = 1_800_000L
     }
 
     private val secureStore = SecureStore(context)
     private val nativeStore = NativeScheduleStore(context)
     private val publicCache = ConcurrentHashMap<String, Pair<Long, String>>()
     private val groupStatsCache = ConcurrentHashMap<String, Pair<Long, String>>()
+    @Volatile
+    private var canteenCache: Pair<Long, String>? = null
 
     private var attCookie: String?
         get() = secureStore.get("att_cookie")
@@ -115,6 +122,11 @@ class EtuBackend(
                     }
                     val weekStr = if (weekRaw == "2") "2" else "1"
                     200 to buildFreeRooms(dayIdx, weekStr)
+                }
+
+                path == "/api/canteen/menu" && m == "GET" -> {
+                    val force = uri.getQueryParameter("force") == "1"
+                    200 to fetchCanteenMenu(force)
                 }
 
                 path == "/api/auth/me" && m == "GET" -> {
@@ -1048,6 +1060,192 @@ class EtuBackend(
         }.toString()
         publicCache[cacheKey] = now to resStr
         return resStr
+    }
+
+    private fun cleanHtmlText(fragment: String?): String {
+        if (fragment.isNullOrBlank()) return ""
+        val noTags = fragment.replace(Regex("""<[^>]+>"""), " ")
+        val decoded = Html.fromHtml(noTags, Html.FROM_HTML_MODE_LEGACY).toString()
+        return decoded.replace(Regex("""\s+"""), " ").trim()
+    }
+
+    private fun extractDivBlocks(src: String, markerRe: Regex): List<Pair<Int, String>> {
+        val blocks = mutableListOf<Pair<Int, String>>()
+        val divTagRe = Regex("""<(/?)div\b[^>]*>""", RegexOption.IGNORE_CASE)
+        for (m in markerRe.findAll(src)) {
+            val pos = m.range.first
+            var depth = 0
+            var cursor = pos
+            var endPos = src.length
+            while (cursor < src.length) {
+                val nxt = divTagRe.find(src, cursor) ?: break
+                if (nxt.groupValues[1] == "/") {
+                    depth--
+                    if (depth <= 0) {
+                        endPos = nxt.range.last + 1
+                        break
+                    }
+                } else {
+                    depth++
+                }
+                cursor = nxt.range.last + 1
+            }
+            blocks.add(pos to src.substring(pos, endPos))
+        }
+        return blocks
+    }
+
+    private fun parseTvstendHtml(htmlText: String, screenKey: String, defaultCat: String): List<JSONObject> {
+        var src = htmlText.replace(Regex("""<!--.*?-->""", setOf(RegexOption.DOT_MATCHES_ALL)), " ")
+        src = src.replace(Regex("""<(script|style)\b[^>]*>.*?</\1>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)), " ")
+
+        val tokens = mutableListOf<Triple<Int, String, String>>()
+        val h4Re = Regex("""<h4([^>]*)>(.*?)</h4>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        for (hm in h4Re.findAll(src)) {
+            val attrs = hm.groupValues[1]
+            if (Regex("""\beng\b""", RegexOption.IGNORE_CASE).containsMatchIn(attrs)) continue
+            val title = cleanHtmlText(hm.groupValues[2])
+            if (title.isNotEmpty()) tokens.add(Triple(hm.range.first, "cat", title))
+        }
+
+        val bludoRe = Regex("""<div\b[^>]*class=["'][^"']*\bbludo\b[^"']*["'][^>]*>""", RegexOption.IGNORE_CASE)
+        for ((pos, block) in extractDivBlocks(src, bludoRe)) {
+            tokens.add(Triple(pos, "item", block))
+        }
+        tokens.sortBy { it.first }
+
+        val catOrder = mutableListOf<String>()
+        val catItems = LinkedHashMap<String, JSONArray>()
+        val catSeen = HashMap<String, HashSet<String>>()
+        var currentCat = defaultCat
+
+        val h2Re = Regex("""<h2[^>]*>(.*?)</h2>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val nameDivRe = Regex("""<div\b[^>]*class=["'][^"']*\bname\b[^"']*["'][^>]*>(.*?)</div>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val pRe = Regex("""<p\b[^>]*>(.*?)</p>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val wRe = Regex("""class=["'][^"']*\b(?:massa|gr)\b[^"']*["'][^>]*>(.*?)</div>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val kRe = Regex("""class=["'][^"']*\bkalor\b[^"']*["'][^>]*>(.*?)</div>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val h3Re = Regex("""<h3[^>]*>(.*?)</h3>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val cenRe = Regex("""class=["'][^"']*\b(?:price|price-qr|cen)\b[^"']*["'][^>]*>(.*?)</""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+
+        for ((_, kind, value) in tokens) {
+            if (kind == "cat") {
+                currentCat = value
+                continue
+            }
+            val block = value
+            var name = h2Re.find(block)?.let { cleanHtmlText(it.groupValues[1]) }.orEmpty()
+            if (name.isEmpty()) {
+                nameDivRe.find(block)?.let { m ->
+                    name = cleanHtmlText(pRe.replace(m.groupValues[1], " "))
+                }
+            }
+            if (name.isEmpty() || name.equals("нет данных", ignoreCase = true)) continue
+
+            var desc = pRe.find(block)?.let { cleanHtmlText(it.groupValues[1]) }.orEmpty()
+            if (desc.equals(name, ignoreCase = true)) desc = ""
+            val weight = wRe.find(block)?.let { cleanHtmlText(it.groupValues[1]) }.orEmpty()
+            val kcal = kRe.find(block)?.let { cleanHtmlText(it.groupValues[1]) }.orEmpty()
+            var price = h3Re.find(block)?.let { cleanHtmlText(it.groupValues[1]) }.orEmpty()
+            if (price.isEmpty()) {
+                price = cenRe.find(block)?.let { cleanHtmlText(it.groupValues[1]) }.orEmpty()
+            }
+
+            if (!catItems.containsKey(currentCat)) {
+                catOrder.add(currentCat)
+                catItems[currentCat] = JSONArray()
+                catSeen[currentCat] = HashSet()
+            }
+            val dedupKey = "${name.lowercase()}|$price"
+            val seen = catSeen[currentCat]!!
+            if (!seen.add(dedupKey)) continue
+
+            catItems[currentCat]!!.put(JSONObject().apply {
+                put("name", name)
+                put("desc", desc)
+                put("weight", weight)
+                put("kcal", kcal)
+                put("price", price)
+            })
+        }
+
+        val result = mutableListOf<JSONObject>()
+        catOrder.forEachIndexed { idx, title ->
+            val items = catItems[title] ?: return@forEachIndexed
+            if (items.length() > 0) {
+                result.add(JSONObject().apply {
+                    put("id", "${screenKey}_$idx")
+                    put("screen", screenKey)
+                    put("title", title)
+                    put("items", items)
+                })
+            }
+        }
+        return result
+    }
+
+    private fun fetchCanteenMenu(force: Boolean): String {
+        val now = System.currentTimeMillis()
+        val cached = canteenCache
+        if (!force && cached != null && (now - cached.first) < CANTEEN_TTL_MS) {
+            return JSONObject(cached.second).apply {
+                put("cached", true)
+                put("stale", false)
+            }.toString()
+        }
+
+        val screens = listOf(
+            Triple("main", CANTEEN_MAIN_URL, "Основное меню"),
+            Triple("drinks", CANTEEN_DRINKS_URL, "Напитки")
+        )
+        val categoriesArr = JSONArray()
+        var successCount = 0
+        for ((skey, url, defaultCat) in screens) {
+            runCatching {
+                val res = httpCall(
+                    method = "GET",
+                    url = url,
+                    headers = mapOf("User-Agent" to "EtuPulse/1.0", "Accept" to "text/html")
+                )
+                if (res.code in 200..299) {
+                    successCount++
+                    parseTvstendHtml(res.body, skey, defaultCat).forEach { categoriesArr.put(it) }
+                }
+            }
+        }
+
+        if (successCount == 0 && cached != null) {
+            return JSONObject(cached.second).apply {
+                put("cached", true)
+                put("stale", true)
+                put("note", "Табло временно недоступно — показано меню из последнего кэша.")
+            }.toString()
+        }
+
+        val offline = successCount == 0
+        val empty = categoriesArr.length() == 0
+        val note = when {
+            offline -> "Табло буфета временно недоступно."
+            empty -> "На онлайн-табло буфета сейчас нет активного меню — обычно оно отображается в рабочие часы."
+            else -> ""
+        }
+        val payloadStr = JSONObject().apply {
+            put("updatedAt", Instant.now().toString())
+            put("cached", false)
+            put("stale", false)
+            put("empty", empty)
+            put("offline", offline)
+            put("note", note)
+            put("sourceUrl", "http://latte.tvstend.ru/")
+            put("fallbackUrls", JSONObject().apply {
+                put("main", CANTEEN_MAIN_URL)
+                put("drinks", CANTEEN_DRINKS_URL)
+            })
+            put("categories", categoriesArr)
+        }.toString()
+        if (!offline) {
+            canteenCache = now to payloadStr
+        }
+        return payloadStr
     }
 
     private fun parseHhmmSec(raw: String): Int? {

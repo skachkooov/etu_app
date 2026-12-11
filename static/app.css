@@ -1420,3 +1420,115 @@ body.sheet-open .tab-bar {
   object-fit: contain;
   border-radius: 8px;
 }
+
+/* Canteen Menu */
+.canteen-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.canteen-item:last-child {
+  border-bottom: none;
+}
+
+.canteen-price {
+  flex-shrink: 0;
+  font-size: 14px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  color: var(--blue);
+  background: rgba(0, 122, 255, 0.12);
+  padding: 4px 9px;
+  border-radius: 10px;
+}
+
+/* Campus Map (Beta) */
+.beta-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.campus-map-wrap {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 8px;
+  overflow: hidden;
+}
+
+.campus-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.map-park {
+  fill: rgba(40, 167, 69, 0.12);
+  stroke: rgba(40, 167, 69, 0.25);
+  stroke-width: 1;
+}
+
+.map-yard {
+  fill: rgba(120, 120, 128, 0.08);
+  stroke: var(--border);
+  stroke-dasharray: 4 4;
+  stroke-width: 1;
+}
+
+.map-road {
+  stroke: var(--border);
+  stroke-width: 12;
+  stroke-linecap: round;
+  fill: none;
+}
+
+.map-street {
+  fill: var(--text-sec);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.map-bldg {
+  cursor: pointer;
+}
+
+.map-bldg-shape {
+  fill: var(--surface);
+  stroke: var(--blue);
+  stroke-opacity: 0.45;
+  stroke-width: 1.6;
+  transition: fill 0.15s ease, stroke 0.15s ease;
+}
+
+.map-bldg.active .map-bldg-shape {
+  fill: rgba(0, 122, 255, 0.22);
+  stroke: var(--blue);
+  stroke-width: 2.5;
+}
+
+.map-bldg-num {
+  fill: var(--text);
+  font-size: 14px;
+  font-weight: 800;
+  text-anchor: middle;
+  dominant-baseline: central;
+  pointer-events: none;
+}
+
+.map-bldg.active .map-bldg-num {
+  fill: var(--blue);
+}

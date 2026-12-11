@@ -25,14 +25,18 @@ actor EtuNativeBackend {
     private let idBase = "https://api.id.etu.ru"
     private let idPortalBase = "https://api.id.etu.ru/portal"
     private let lkBase = "https://lk.etu.ru"
+    private let canteenMainURL = "http://latte.tvstend.ru/reklama"
+    private let canteenDrinksURL = "http://latte.tvstend.ru/china4"
 
     private let attCookieKey = "etu_att_session"
     private let lkCookieKey = "etu_lk_session"
 
     private var publicCache: [String: (ts: Date, body: String)] = [:]
     private var groupStatsCache: [String: (ts: Date, body: String)] = [:]
+    private var canteenCache: (ts: Date, body: String)?
     private let publicTTL: TimeInterval = 300
     private let groupStatsTTL: TimeInterval = 60
+    private let canteenTTL: TimeInterval = 1800
 
     private let noRedirectDelegate = NoRedirectDelegate()
 
@@ -116,6 +120,11 @@ actor EtuNativeBackend {
                 }
                 let weekStr = (weekRaw == "2") ? "2" : "1"
                 return (200, try await buildFreeRooms(dayIdx: dayIdx, weekStr: weekStr))
+            }
+
+            if path == "/api/canteen/menu" && m == "GET" {
+                let force = queryParam(comps, "force") == "1"
+                return (200, await fetchCanteenMenu(force: force))
             }
 
             if path == "/api/auth/me" && m == "GET" {
@@ -1337,6 +1346,223 @@ actor EtuNativeBackend {
         ])
         publicCache[cacheKey] = (Date(), resultStr)
         return resultStr
+    }
+
+    // MARK: - Canteen Menu (latte.tvstend.ru)
+
+    private func cleanHtmlText(_ fragment: String) -> String {
+        guard !fragment.isEmpty else { return "" }
+        var s = fragment.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+        let entities: [(String, String)] = [
+            ("&nbsp;", " "), ("&amp;", "&"), ("&quot;", "\""), ("&lt;", "<"), ("&gt;", ">"),
+            ("&laquo;", "«"), ("&raquo;", "»"), ("&mdash;", "—"), ("&ndash;", "–"), ("&#039;", "'"), ("&apos;", "'")
+        ]
+        for (ent, rep) in entities {
+            s = s.replacingOccurrences(of: ent, with: rep, options: .caseInsensitive)
+        }
+        return s.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func firstCapture(_ text: String, pattern: String, group: Int = 1) -> String? {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators, .caseInsensitive]) else {
+            return nil
+        }
+        let ns = text as NSString
+        guard let match = re.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+              group < match.numberOfRanges else {
+            return nil
+        }
+        let r = match.range(at: group)
+        guard r.location != NSNotFound else { return nil }
+        return ns.substring(with: r)
+    }
+
+    private func extractDivBlocks(_ src: String, markerPattern: String) -> [(pos: Int, block: String)] {
+        guard let markerRe = try? NSRegularExpression(pattern: markerPattern, options: [.caseInsensitive]),
+              let divRe = try? NSRegularExpression(pattern: "<(/?)div\\b[^>]*>", options: [.caseInsensitive]) else {
+            return []
+        }
+        let ns = src as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        var blocks: [(Int, String)] = []
+        for m in markerRe.matches(in: src, range: fullRange) {
+            let pos = m.range.location
+            var depth = 0
+            var cursor = pos
+            var endPos = ns.length
+            while cursor < ns.length {
+                guard let nxt = divRe.firstMatch(in: src, range: NSRange(location: cursor, length: ns.length - cursor)) else {
+                    break
+                }
+                let isClose = ns.substring(with: nxt.range(at: 1)) == "/"
+                if isClose {
+                    depth -= 1
+                    if depth <= 0 {
+                        endPos = nxt.range.location + nxt.range.length
+                        break
+                    }
+                } else {
+                    depth += 1
+                }
+                cursor = nxt.range.location + nxt.range.length
+            }
+            blocks.append((pos, ns.substring(with: NSRange(location: pos, length: endPos - pos))))
+        }
+        return blocks
+    }
+
+    private func parseTvstendHtml(_ htmlText: String, screenKey: String, defaultCat: String) -> [[String: Any]] {
+        var src = htmlText
+        if let commentRe = try? NSRegularExpression(pattern: "<!--.*?-->", options: [.dotMatchesLineSeparators]) {
+            src = commentRe.stringByReplacingMatches(in: src, range: NSRange(location: 0, length: (src as NSString).length), withTemplate: " ")
+        }
+        if let scriptRe = try? NSRegularExpression(pattern: "<(script|style)\\b[^>]*>.*?</\\1>", options: [.dotMatchesLineSeparators, .caseInsensitive]) {
+            src = scriptRe.stringByReplacingMatches(in: src, range: NSRange(location: 0, length: (src as NSString).length), withTemplate: " ")
+        }
+
+        var tokens: [(pos: Int, kind: String, val: String)] = []
+        if let h4Re = try? NSRegularExpression(pattern: "<h4([^>]*)>(.*?)</h4>", options: [.dotMatchesLineSeparators, .caseInsensitive]) {
+            let ns = src as NSString
+            for hm in h4Re.matches(in: src, range: NSRange(location: 0, length: ns.length)) {
+                let attrs = ns.substring(with: hm.range(at: 1))
+                if attrs.range(of: "\\beng\\b", options: [.regularExpression, .caseInsensitive]) != nil {
+                    continue
+                }
+                let title = cleanHtmlText(ns.substring(with: hm.range(at: 2)))
+                if !title.isEmpty {
+                    tokens.append((hm.range.location, "cat", title))
+                }
+            }
+        }
+
+        let bludoPattern = "<div\\b[^>]*class=[\"'][^\"']*\\bbludo\\b[^\"']*[\"'][^>]*>"
+        for item in extractDivBlocks(src, markerPattern: bludoPattern) {
+            tokens.append((item.pos, "item", item.block))
+        }
+        tokens.sort { $0.pos < $1.pos }
+
+        var catOrder: [String] = []
+        var catItems: [String: [[String: Any]]] = [:]
+        var catSeen: [String: Set<String>] = [:]
+        var currentCat = defaultCat
+
+        for tok in tokens {
+            if tok.kind == "cat" {
+                currentCat = tok.val
+                continue
+            }
+            let block = tok.val
+            var name = cleanHtmlText(firstCapture(block, pattern: "<h2[^>]*>(.*?)</h2>") ?? "")
+            if name.isEmpty,
+               let wrap = firstCapture(block, pattern: "<div\\b[^>]*class=[\"'][^\"']*\\bname\\b[^\"']*[\"'][^>]*>(.*?)</div>") {
+                let strippedP = wrap.replacingOccurrences(of: "<p\\b[^>]*>.*?</p>", with: " ", options: .regularExpression)
+                name = cleanHtmlText(strippedP)
+            }
+            if name.isEmpty || name.lowercased() == "нет данных" { continue }
+
+            var desc = cleanHtmlText(firstCapture(block, pattern: "<p\\b[^>]*>(.*?)</p>") ?? "")
+            if desc.lowercased() == name.lowercased() { desc = "" }
+            let weight = cleanHtmlText(firstCapture(block, pattern: "class=[\"'][^\"']*\\b(?:massa|gr)\\b[^\"']*[\"'][^>]*>(.*?)</div>") ?? "")
+            let kcal = cleanHtmlText(firstCapture(block, pattern: "class=[\"'][^\"']*\\bkalor\\b[^\"']*[\"'][^>]*>(.*?)</div>") ?? "")
+            var price = cleanHtmlText(firstCapture(block, pattern: "<h3[^>]*>(.*?)</h3>") ?? "")
+            if price.isEmpty {
+                price = cleanHtmlText(firstCapture(block, pattern: "class=[\"'][^\"']*\\b(?:price|price-qr|cen)\\b[^\"']*[\"'][^>]*>(.*?)</") ?? "")
+            }
+
+            if catItems[currentCat] == nil {
+                catOrder.append(currentCat)
+                catItems[currentCat] = []
+                catSeen[currentCat] = []
+            }
+            let dedupKey = "\(name.lowercased())|\(price)"
+            if catSeen[currentCat]?.contains(dedupKey) == true { continue }
+            catSeen[currentCat]?.insert(dedupKey)
+            catItems[currentCat]?.append([
+                "name": name,
+                "desc": desc,
+                "weight": weight,
+                "kcal": kcal,
+                "price": price
+            ])
+        }
+
+        var result: [[String: Any]] = []
+        for (idx, title) in catOrder.enumerated() {
+            guard let items = catItems[title], !items.isEmpty else { continue }
+            result.append([
+                "id": "\(screenKey)_\(idx)",
+                "screen": screenKey,
+                "title": title,
+                "items": items
+            ])
+        }
+        return result
+    }
+
+    private func fetchCanteenMenu(force: Bool) async -> String {
+        if !force, let cached = canteenCache, Date().timeIntervalSince(cached.ts) < canteenTTL {
+            var obj = parseDict(cached.body)
+            obj["cached"] = true
+            obj["stale"] = false
+            return stringify(obj)
+        }
+
+        let screens: [(key: String, url: String, defCat: String)] = [
+            ("main", canteenMainURL, "Основное меню"),
+            ("drinks", canteenDrinksURL, "Напитки")
+        ]
+        var categories: [[String: Any]] = []
+        var successCount = 0
+        for sc in screens {
+            if let res = try? await performHTTP(
+                session: manualSession,
+                method: "GET",
+                urlString: sc.url,
+                headers: ["User-Agent": "EtuPulse/1.0", "Accept": "text/html"]
+            ), (200..<300).contains(res.status) {
+                successCount += 1
+                categories.append(contentsOf: parseTvstendHtml(res.body, screenKey: sc.key, defaultCat: sc.defCat))
+            }
+        }
+
+        if successCount == 0, let cached = canteenCache {
+            var obj = parseDict(cached.body)
+            obj["cached"] = true
+            obj["stale"] = true
+            obj["note"] = "Табло временно недоступно — показано меню из последнего кэша."
+            return stringify(obj)
+        }
+
+        let offline = (successCount == 0)
+        let empty = categories.isEmpty
+        let note: String
+        if offline {
+            note = "Табло буфета временно недоступно."
+        } else if empty {
+            note = "На онлайн-табло буфета сейчас нет активного меню — обычно оно отображается в рабочие часы."
+        } else {
+            note = ""
+        }
+
+        let payloadStr = stringify([
+            "updatedAt": ISO8601DateFormatter().string(from: Date()),
+            "cached": false,
+            "stale": false,
+            "empty": empty,
+            "offline": offline,
+            "note": note,
+            "sourceUrl": "http://latte.tvstend.ru/",
+            "fallbackUrls": [
+                "main": canteenMainURL,
+                "drinks": canteenDrinksURL
+            ],
+            "categories": categories
+        ])
+        if !offline {
+            canteenCache = (Date(), payloadStr)
+        }
+        return payloadStr
     }
 
     private func parseHhmmSec(_ raw: String) -> Int? {

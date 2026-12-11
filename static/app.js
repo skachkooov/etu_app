@@ -57,6 +57,7 @@ const state = {
   lkAnnouncements: null,
   lkMedical: null,
   lkMaxLink: null,
+  canteen: null,
 
   notes: loadJSON(LS_NOTES, {}),
   theme: localStorage.getItem(LS_THEME) || "auto",
@@ -73,6 +74,7 @@ const state = {
     pacs: false,
     lk: false,
     login: false,
+    canteen: false,
   },
   errors: {},
 };
@@ -4142,6 +4144,399 @@ async function openMedicalSheet() {
   `;
 }
 
+async function openCanteenSheet(forceRefresh = false) {
+  let screenFilter = "all"; // all | main | drinks
+  let catFilter = "all";
+  let search = "";
+
+  openSheet(
+    "Буфет ЛЭТИ",
+    (body) => {
+      body.innerHTML = `<div class="center muted" style="padding:24px;">Загружаем меню буфета...</div>`;
+    },
+    `<button class="sheet-text-btn" id="cnt-ref" type="button">Обновить</button>`
+  );
+
+  async function fetchMenu(force = false) {
+    state.loading.canteen = true;
+    try {
+      state.canteen = await apiFetch(`/api/canteen/menu${force ? "?force=1" : ""}`);
+      state.errors.canteen = null;
+    } catch (e) {
+      state.errors.canteen = e.message || "Не удалось загрузить меню";
+    } finally {
+      state.loading.canteen = false;
+    }
+  }
+
+  if (forceRefresh || !state.canteen) {
+    await fetchMenu(forceRefresh);
+  }
+
+  const refBtn = document.getElementById("cnt-ref");
+  if (refBtn) {
+    refBtn.onclick = async () => {
+      refBtn.disabled = true;
+      await fetchMenu(true);
+      refBtn.disabled = false;
+      draw();
+    };
+  }
+
+  const body = document.getElementById("sheet-body");
+  function formatPrice(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    return /\d$/.test(s) ? `${s} ₽` : s;
+  }
+
+  function draw() {
+    if (!body) return;
+    if (state.loading.canteen && !state.canteen) {
+      body.innerHTML = `<div class="center muted" style="padding:24px;">Загружаем меню буфета...</div>`;
+      return;
+    }
+    const data = state.canteen || { categories: [], fallbackUrls: {} };
+    const allCats = Array.isArray(data.categories) ? data.categories : [];
+    const byScreen = allCats.filter((c) => screenFilter === "all" || c.screen === screenFilter);
+    if (catFilter !== "all" && !byScreen.some((c) => c.id === catFilter)) {
+      catFilter = "all";
+    }
+
+    const q = search.trim().toLowerCase();
+    const visibleCats = byScreen
+      .filter((c) => catFilter === "all" || c.id === catFilter)
+      .map((c) => ({
+        ...c,
+        items: (c.items || []).filter((it) => {
+          if (!q) return true;
+          return `${it.name || ""} ${it.desc || ""}`.toLowerCase().includes(q);
+        }),
+      }))
+      .filter((c) => c.items.length > 0);
+
+    const updTxt = data.updatedAt ? formatDateTime(data.updatedAt) : "";
+    const metaInfo = [
+      updTxt ? `Обновлено: ${updTxt}` : "",
+      data.stale ? "кэш (нет сети)" : data.cached ? "из кэша (30 мин)" : "",
+    ]
+      .filter(Boolean)
+      .join(" • ");
+
+    body.innerHTML = `
+      <div class="segmented">
+        ${[
+          ["all", "Все"],
+          ["main", "Основное меню"],
+          ["drinks", "Напитки"],
+        ]
+          .map(
+            ([k, lbl]) =>
+              `<button class="seg-btn ${screenFilter === k ? "active" : ""}" data-cscr="${k}" type="button">${lbl}</button>`
+          )
+          .join("")}
+      </div>
+      <input class="input" id="cnt-search" type="search" placeholder="Поиск блюда или напитка..." value="${esc(search)}" />
+      ${
+        byScreen.length > 1
+          ? `<div class="year-chips">
+              <button class="year-chip ${catFilter === "all" ? "active" : ""}" data-ccat="all" type="button">Все разделы</button>
+              ${byScreen
+                .map(
+                  (c) =>
+                    `<button class="year-chip ${catFilter === c.id ? "active" : ""}" data-ccat="${esc(c.id)}" type="button">${esc(c.title)}</button>`
+                )
+                .join("")}
+            </div>`
+          : ""
+      }
+      ${metaInfo ? `<div class="small muted" style="padding:0 2px;">${esc(metaInfo)}</div>` : ""}
+      ${data.note ? `<div class="beta-banner">${esc(data.note)}</div>` : ""}
+      ${state.errors.canteen ? `<div class="error-box">${esc(state.errors.canteen)}</div>` : ""}
+      <div class="sheet-scroll-list">
+        ${
+          !allCats.length
+            ? `<div class="card center" style="padding:18px 14px;">
+                <div class="muted" style="font-size:14px;">Актуальное меню на табло сейчас отсутствует</div>
+                <div class="small muted" style="margin-top:6px;">Можно открыть исходное веб-табло напрямую:</div>
+                <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:12px;">
+                  <a class="btn btn-soft btn-sm" href="${esc(data.fallbackUrls?.main || "http://latte.tvstend.ru/reklama")}" target="_blank" rel="noopener" style="text-decoration:none;">Основное меню ↗</a>
+                  <a class="btn btn-soft btn-sm" href="${esc(data.fallbackUrls?.drinks || "http://latte.tvstend.ru/china4")}" target="_blank" rel="noopener" style="text-decoration:none;">Напитки ↗</a>
+                </div>
+              </div>`
+            : !visibleCats.length
+            ? `<div class="card center muted">По вашему запросу ничего не найдено</div>`
+            : visibleCats
+                .map(
+                  (c) => `
+                <div class="small muted" style="font-weight:700;margin:6px 2px 4px;">${esc(c.title)}</div>
+                <div class="card" style="padding:4px 12px;">
+                  ${c.items
+                    .map((it) => {
+                      const sub = [it.desc, it.weight, it.kcal].filter(Boolean).join(" • ");
+                      const pr = formatPrice(it.price);
+                      return `
+                        <div class="canteen-item">
+                          <div style="min-width:0;">
+                            <div style="font-size:14px;font-weight:700;line-height:1.3;">${esc(it.name)}</div>
+                            ${sub ? `<div class="small muted" style="margin-top:2px;">${esc(sub)}</div>` : ""}
+                          </div>
+                          ${pr ? `<span class="canteen-price">${esc(pr)}</span>` : ""}
+                        </div>
+                      `;
+                    })
+                    .join("")}
+                </div>
+              `
+                )
+                .join("")
+        }
+        ${
+          allCats.length
+            ? `<div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;padding-top:4px;">
+                <a class="btn btn-soft btn-sm" href="http://latte.tvstend.ru/" target="_blank" rel="noopener" style="text-decoration:none;">Открыть табло latte.tvstend.ru ↗</a>
+              </div>`
+            : ""
+        }
+      </div>
+    `;
+
+    body.querySelectorAll("[data-cscr]").forEach((b) => {
+      b.onclick = () => {
+        screenFilter = b.dataset.cscr;
+        catFilter = "all";
+        draw();
+      };
+    });
+    body.querySelectorAll("[data-ccat]").forEach((b) => {
+      b.onclick = () => {
+        catFilter = b.dataset.ccat;
+        draw();
+      };
+    });
+    const srch = document.getElementById("cnt-search");
+    if (srch) {
+      srch.oninput = (e) => {
+        const pos = srch.selectionStart;
+        search = e.target.value;
+        draw();
+        const el = document.getElementById("cnt-search");
+        if (el) {
+          el.focus();
+          if (typeof pos === "number") el.setSelectionRange(pos, pos);
+        }
+      };
+    }
+    attachChipFades(body);
+  }
+
+  draw();
+}
+
+const ETU_CAMPUS_BUILDINGS = [
+  {
+    id: "5",
+    label: "5 корпус",
+    subtitle: "Главный вход с ул. Профессора Попова",
+    desc: "Основной учебный и административный корпус со стороны ул. Проф. Попова, д. 5. Рядом проход в корпуса 3 и 1, деканаты и учебные аудитории.",
+    rooms: "Аудитории 51xx–54xx",
+  },
+  {
+    id: "1",
+    label: "1 корпус",
+    subtitle: "Южная часть кампуса • ул. Инструментальная",
+    desc: "Исторический корпус на территории кампуса. Переходы соединяют его с корпусами 2 и 3.",
+    rooms: "Аудитории 11xx–14xx",
+  },
+  {
+    id: "2",
+    label: "2 корпус",
+    subtitle: "Западная линия кампуса",
+    desc: "Учебный и лабораторный корпус в западной части квартала рядом с 1-м корпусом и главным двором.",
+    rooms: "Аудитории 21xx–24xx",
+  },
+  {
+    id: "3",
+    label: "3 корпус",
+    subtitle: "Центральный блок между 5, 1 и 6 корпусами",
+    desc: "Центральный учебный корпус с поточными аудиториями, переходами и основными зонами питания.",
+    rooms: "Аудитории 31xx–34xx",
+  },
+  {
+    id: "4",
+    label: "4 корпус",
+    subtitle: "Со стороны Аптекарского проспекта",
+    desc: "Корпус в восточной части территории вдоль Аптекарского проспекта.",
+    rooms: "Аудитории 41xx–44xx",
+  },
+  {
+    id: "6",
+    label: "6 корпус",
+    subtitle: "Юго-восточный блок • Аптекарский пр.",
+    desc: "Учебный корпус со входом со двора и проходом со стороны Аптекарского проспекта / ул. Инструментальной.",
+    rooms: "Аудитории 61xx–64xx",
+  },
+  {
+    id: "7",
+    label: "7 корпус",
+    subtitle: "Аптекарский проспект (юг)",
+    desc: "Корпус в юго-восточной части кампуса со стороны Аптекарского проспекта.",
+    rooms: "Аудитории 71xx–74xx",
+  },
+  {
+    id: "8",
+    label: "8 корпус",
+    subtitle: "Восточный корпус у Аптекарского проспекта",
+    desc: "Отдельно расположенный корпус со стороны Аптекарского проспекта.",
+    rooms: "Аудитории 8xxx",
+  },
+  {
+    id: "D",
+    label: "Корпус D / Технопарк",
+    subtitle: "Юго-западная часть территории",
+    desc: "Проектные пространства, лаборатории и студенческие коворкинги ближе к ул. Инструментальной.",
+    rooms: "Пространства D / коворкинги",
+  },
+];
+
+function openCampusMapSheet() {
+  let selectedId = "5";
+  openSheet("Карта кампуса", (body) => {
+    body.innerHTML = "";
+  });
+  const titleEl = document.getElementById("sheet-title");
+  if (titleEl) {
+    titleEl.innerHTML = 'Карта кампуса <span class="pill pill-orange" style="margin-left:6px;font-size:11px;vertical-align:middle;">Бета</span>';
+  }
+  const body = document.getElementById("sheet-body");
+
+  function draw() {
+    if (!body) return;
+    const b = ETU_CAMPUS_BUILDINGS.find((x) => x.id === selectedId) || ETU_CAMPUS_BUILDINGS[0];
+    body.innerHTML = `
+      <div class="beta-banner">
+        <span>⚠️</span>
+        <span><b>Бета-версия:</b> схема корпусов носит ориентировочный характер и будет уточняться.</span>
+      </div>
+      <div class="campus-map-wrap">
+        <svg class="campus-svg" viewBox="0 0 600 410" role="img" aria-label="Схема кампуса СПбГЭТУ ЛЭТИ">
+          <rect x="34" y="46" width="500" height="316" rx="16" class="map-yard" />
+          <rect x="44" y="56" width="110" height="72" rx="12" class="map-park" />
+          <text x="99" y="96" class="map-street" text-anchor="middle" style="font-size:10px;">Сквер</text>
+
+          <line x1="16" y1="26" x2="584" y2="26" class="map-road" />
+          <text x="300" y="16" class="map-street" text-anchor="middle">ул. Профессора Попова (д. 5)</text>
+
+          <line x1="564" y1="26" x2="564" y2="386" class="map-road" />
+          <text x="580" y="210" class="map-street" text-anchor="middle" transform="rotate(-90 580 210)">Аптекарский проспект</text>
+
+          <line x1="16" y1="386" x2="584" y2="386" class="map-road" />
+          <text x="330" y="403" class="map-street" text-anchor="middle">ул. Инструментальная</text>
+          <text x="22" y="403" class="map-street" style="fill:var(--blue);font-size:10px;">↙ к м. Петроградская</text>
+
+          <g transform="translate(514, 62)">
+            <circle cx="0" cy="0" r="14" fill="var(--surface)" stroke="var(--border)" />
+            <text x="0" y="4" class="map-street" text-anchor="middle" style="font-weight:800;font-size:10px;">С ↑</text>
+          </g>
+
+          <line x1="258" y1="128" x2="258" y2="164" stroke="var(--border)" stroke-width="6" />
+          <line x1="200" y1="210" x2="232" y2="210" stroke="var(--border)" stroke-width="6" />
+          <line x1="336" y1="210" x2="366" y2="210" stroke="var(--border)" stroke-width="6" />
+          <line x1="284" y1="252" x2="284" y2="286" stroke="var(--border)" stroke-width="6" />
+
+          <g class="map-bldg ${selectedId === "5" ? "active" : ""}" data-bldg="5">
+            <rect x="172" y="56" width="176" height="72" rx="10" class="map-bldg-shape" />
+            <text x="260" y="88" class="map-bldg-num">5</text>
+            <text x="260" y="109" class="map-street" text-anchor="middle" style="font-size:10px;">Главный вход</text>
+          </g>
+
+          <g class="map-bldg ${selectedId === "4" ? "active" : ""}" data-bldg="4">
+            <rect x="384" y="64" width="108" height="70" rx="10" class="map-bldg-shape" />
+            <text x="438" y="99" class="map-bldg-num">4</text>
+          </g>
+
+          <g class="map-bldg ${selectedId === "8" ? "active" : ""}" data-bldg="8">
+            <rect x="444" y="152" width="72" height="58" rx="10" class="map-bldg-shape" />
+            <text x="480" y="181" class="map-bldg-num">8</text>
+          </g>
+
+          <g class="map-bldg ${selectedId === "2" ? "active" : ""}" data-bldg="2">
+            <rect x="74" y="154" width="126" height="66" rx="10" class="map-bldg-shape" />
+            <text x="137" y="187" class="map-bldg-num">2</text>
+          </g>
+
+          <g class="map-bldg ${selectedId === "3" ? "active" : ""}" data-bldg="3">
+            <rect x="232" y="164" width="104" height="88" rx="10" class="map-bldg-shape" />
+            <text x="284" y="208" class="map-bldg-num">3</text>
+          </g>
+
+          <g class="map-bldg ${selectedId === "6" ? "active" : ""}" data-bldg="6">
+            <rect x="366" y="182" width="66" height="106" rx="10" class="map-bldg-shape" />
+            <text x="399" y="235" class="map-bldg-num">6</text>
+          </g>
+
+          <g class="map-bldg ${selectedId === "7" ? "active" : ""}" data-bldg="7">
+            <rect x="446" y="240" width="72" height="104" rx="10" class="map-bldg-shape" />
+            <text x="482" y="292" class="map-bldg-num">7</text>
+          </g>
+
+          <g class="map-bldg ${selectedId === "1" ? "active" : ""}" data-bldg="1">
+            <rect x="220" y="286" width="144" height="62" rx="10" class="map-bldg-shape" />
+            <text x="292" y="317" class="map-bldg-num">1</text>
+          </g>
+
+          <g class="map-bldg ${selectedId === "D" ? "active" : ""}" data-bldg="D">
+            <rect x="64" y="264" width="114" height="72" rx="10" class="map-bldg-shape" />
+            <text x="121" y="300" class="map-bldg-num">D</text>
+          </g>
+        </svg>
+      </div>
+      <div class="year-chips">
+        ${ETU_CAMPUS_BUILDINGS.map(
+          (item) =>
+            `<button class="year-chip ${selectedId === item.id ? "active" : ""}" data-bchip="${esc(item.id)}" type="button">${esc(item.id === "D" ? "D / Технопарк" : `${item.id} корп.`)}</button>`
+        ).join("")}
+      </div>
+      <div class="card">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <b style="font-size:15px;">${esc(b.label)}</b>
+          <span class="pill pill-blue">${esc(b.rooms)}</span>
+        </div>
+        <div class="small muted" style="margin-top:3px;">${esc(b.subtitle)}</div>
+        <div class="small" style="margin-top:8px;line-height:1.45;">${esc(b.desc)}</div>
+      </div>
+    `;
+
+    body.querySelectorAll("[data-bldg], [data-bchip]").forEach((el) => {
+      el.onclick = () => {
+        selectedId = el.dataset.bldg || el.dataset.bchip;
+        draw();
+      };
+    });
+    attachChipFades(body);
+  }
+
+  draw();
+}
+
+function campusSectionHtml() {
+  return `
+    <div class="section-label">Кампус ЛЭТИ</div>
+    <div class="lk-grid">
+      <button class="lk-tile" id="campus-tile-canteen" type="button">
+        <div class="lk-tile-head"><span>🍽️ Буфет ЛЭТИ</span><span>›</span></div>
+        <div class="lk-tile-val" style="font-size:17px;">Меню и цены</div>
+        <div class="lk-tile-sub">Основное меню и напитки</div>
+      </button>
+      <button class="lk-tile" id="campus-tile-map" type="button">
+        <div class="lk-tile-head"><span>🗺️ Карта</span><span class="pill pill-orange" style="font-size:10px;padding:1px 6px;">Бета</span></div>
+        <div class="lk-tile-val" style="font-size:17px;">Корпуса</div>
+        <div class="lk-tile-sub">Ориентировочная схема</div>
+      </button>
+    </div>
+  `;
+}
+
 function nativeSettingsHtml() {
   if (!isNativeApp()) return "";
   const ns = state.nativeSettings || {
@@ -4400,6 +4795,7 @@ function renderProfile(main) {
   main.innerHTML = `
     ${userCard}
     ${lkHtml}
+    ${campusSectionHtml()}
     ${installCard}
     ${pacsHtml}
     ${nativeSettingsHtml()}
@@ -4450,6 +4846,8 @@ function renderProfile(main) {
   if (document.getElementById("lk-tile-notif")) document.getElementById("lk-tile-notif").onclick = () => openNotificationsSheet();
   if (document.getElementById("lk-tile-med")) document.getElementById("lk-tile-med").onclick = () => openMedicalSheet();
   if (document.getElementById("lk-tile-sch")) document.getElementById("lk-tile-sch").onclick = () => openScholarshipsSheet();
+  if (document.getElementById("campus-tile-canteen")) document.getElementById("campus-tile-canteen").onclick = () => openCanteenSheet();
+  if (document.getElementById("campus-tile-map")) document.getElementById("campus-tile-map").onclick = () => openCampusMapSheet();
   async function saveNativePref(patch) {
     const cur = state.nativeSettings || { lessonReminders: false, leadMinutes: 10, lkAlerts: false };
     const next = { ...cur, ...patch };
