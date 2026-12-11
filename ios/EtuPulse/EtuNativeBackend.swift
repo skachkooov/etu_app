@@ -466,26 +466,37 @@ actor EtuNativeBackend {
             }
             let uid = "\(uidAny)"
             let encUid = uid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? uid
-            let activeRaw = try await lkRequest(path: "/api/medical-document/active/user/\(encUid)?page=1", lkCookie: lk)
-            let entriesRaw = try? await lkRequest(path: "/api/medical-document/user/\(encUid)?page=1", lkCookie: lk)
-
-            func extractItems(_ rawStr: String?) -> [[String: Any]] {
-                guard let rawStr else { return [] }
-                let obj = parseDict(rawStr)
-                let arr = (obj["data"] as? [[String: Any]]) ?? (parseArray(rawStr) as? [[String: Any]]) ?? []
-                return arr.filter { ($0["id"] as? Int) != -1 }
+            let activeRaw: String
+            do {
+                activeRaw = try await lkRequest(path: "/api/medical-document/active/user/\(encUid)?page=1", lkCookie: lk)
+            } catch BackendError.unauthorized(let msg) {
+                throw BackendError.unauthorized(msg)
+            } catch {
+                activeRaw = ""
+            }
+            let entriesRaw: String
+            do {
+                entriesRaw = try await lkRequest(path: "/api/medical-document/user/\(encUid)?page=1", lkCookie: lk)
+            } catch BackendError.unauthorized(let msg) {
+                throw BackendError.unauthorized(msg)
+            } catch {
+                entriesRaw = ""
             }
 
-            let active = extractItems(activeRaw)
-            let entries = extractItems(entriesRaw)
+            let rawActiveArr = parseArrayFlexible(activeRaw, keys: ["data"]).compactMap { $0 as? [String: Any] }
+            let active = rawActiveArr.filter { ($0["id"] as? Int) != -1 }
+            let entries = parseArrayFlexible(entriesRaw, keys: ["data"]).compactMap { $0 as? [String: Any] }
+                .filter { ($0["id"] as? Int) != -1 }
             var exemption: Any = NSNull()
-            if let first = active.first {
+            for first in rawActiveArr {
                 if let st = first["student"] as? [String: Any],
                    let ex = st["fluorography_medical_exemption"], !(ex is NSNull) {
                     exemption = ex
+                    break
                 } else if let wk = first["worker"] as? [String: Any],
                           let ex = wk["fluorography_medical_exemption"], !(ex is NSNull) {
                     exemption = ex
+                    break
                 }
             }
             return (200, stringify([
@@ -511,31 +522,57 @@ actor EtuNativeBackend {
             }
             var gradesObj: [String: Any] = [:]
             if let eduId {
-                gradesObj = parseDict(try await lkRequest(path: "/api/education/\(eduId)/grades", lkCookie: lk))
+                do {
+                    gradesObj = parseDict(try await lkRequest(path: "/api/education/\(eduId)/grades", lkCookie: lk))
+                } catch BackendError.unauthorized(let msg) {
+                    throw BackendError.unauthorized(msg)
+                } catch {
+                    gradesObj = [:]
+                }
             }
             return (200, stringify([
                 "educations": educations,
-                "educationId": eduId as Any,
-                "grades": gradesObj["grades"] ?? [],
-                "regradeTickets": gradesObj["regrade_tickets"] ?? []
+                "educationId": eduId ?? NSNull(),
+                "grades": (gradesObj["grades"] as? [Any]) ?? [],
+                "regradeTickets": (gradesObj["regrade_tickets"] as? [Any]) ?? []
             ]))
         }
 
         if path == "/api/lk/hostel" {
-            var contracts = parseArray(try await lkRequest(path: "/api/hostel-accommodation-contracts", lkCookie: lk))
+            var contracts: [Any] = []
+            do {
+                let raw = try await lkRequest(path: "/api/hostel-accommodation-contracts", lkCookie: lk)
+                contracts = parseArrayFlexible(raw, keys: ["data", "contracts"])
+            } catch BackendError.unauthorized(let msg) {
+                throw BackendError.unauthorized(msg)
+            } catch {
+                contracts = []
+            }
             if contracts.isEmpty {
-                if let altRaw = try? await lkRequest(path: "/api/hostel-contracts", lkCookie: lk) {
-                    let alt = parseArray(altRaw)
-                    if !alt.isEmpty { contracts = alt }
+                do {
+                    let altRaw = try await lkRequest(path: "/api/hostel-contracts", lkCookie: lk)
+                    contracts = parseArrayFlexible(altRaw, keys: ["data", "contracts"])
+                } catch BackendError.unauthorized(let msg) {
+                    throw BackendError.unauthorized(msg)
+                } catch {
+                    contracts = []
                 }
             }
             var enriched: [[String: Any]] = []
             for item in contracts {
                 guard var dict = item as? [String: Any] else { continue }
                 var ops: Any = [:]
-                if let cid = dict["id"] {
-                    if let opsRaw = try? await lkRequest(path: "/api/hostel-accommodation-contracts/\(cid)/operations", lkCookie: lk) {
-                        ops = parseDict(opsRaw)
+                if let cid = dict["id"], !(cid is NSNull) {
+                    let cidStr = "\(cid)".trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cidStr.isEmpty {
+                        do {
+                            let opsRaw = try await lkRequest(path: "/api/hostel-accommodation-contracts/\(cidStr)/operations", lkCookie: lk)
+                            ops = parseDict(opsRaw)
+                        } catch BackendError.unauthorized(let msg) {
+                            throw BackendError.unauthorized(msg)
+                        } catch {
+                            ops = [:]
+                        }
                     }
                 }
                 dict["operations"] = ops
@@ -545,14 +582,30 @@ actor EtuNativeBackend {
         }
 
         if path == "/api/lk/scholarships" {
-            let paygrounds = parseArray(try await lkRequest(path: "/api/scholarships", lkCookie: lk))
+            let paygrounds: [Any]
+            do {
+                let raw = try await lkRequest(path: "/api/scholarships", lkCookie: lk)
+                paygrounds = parseArrayFlexible(raw, keys: ["data", "scholarships"])
+            } catch BackendError.unauthorized(let msg) {
+                throw BackendError.unauthorized(msg)
+            } catch {
+                paygrounds = []
+            }
             var items: [[String: Any]] = []
             for pgAny in paygrounds.prefix(5) {
                 guard var pg = pgAny as? [String: Any] else { continue }
                 var pays: [Any] = []
-                if let pid = pg["id"] {
-                    if let paysRaw = try? await lkRequest(path: "/api/scholarships/\(pid)/pays", lkCookie: lk) {
-                        pays = parseArray(paysRaw)
+                if let pid = pg["id"], !(pid is NSNull) {
+                    let pidStr = "\(pid)".trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !pidStr.isEmpty {
+                        do {
+                            let paysRaw = try await lkRequest(path: "/api/scholarships/\(pidStr)/pays", lkCookie: lk)
+                            pays = parseArrayFlexible(paysRaw, keys: ["data", "pays"])
+                        } catch BackendError.unauthorized(let msg) {
+                            throw BackendError.unauthorized(msg)
+                        } catch {
+                            pays = []
+                        }
                     }
                 }
                 pg["pays"] = pays
@@ -1418,6 +1471,19 @@ actor EtuNativeBackend {
             return []
         }
         return arr
+    }
+
+    private func parseArrayFlexible(_ raw: String, keys: [String] = ["data"]) -> [Any] {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return [] }
+        if t.hasPrefix("[") { return parseArray(t) }
+        if t.hasPrefix("{") {
+            let obj = parseDict(t)
+            for k in keys {
+                if let arr = obj[k] as? [Any] { return arr }
+            }
+        }
+        return []
     }
 
     private func stringify(_ obj: Any) -> String {

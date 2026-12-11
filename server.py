@@ -389,6 +389,17 @@ def extract_first_url(obj):
     return None
 
 
+def extract_list(obj, *keys):
+    if isinstance(obj, list):
+        return obj
+    if isinstance(obj, dict):
+        for k in keys:
+            val = obj.get(k)
+            if isinstance(val, list):
+                return val
+    return []
+
+
 def parse_hhmm_sec(val):
     m = re.match(r"^(\d{1,2}):(\d{2})$", str(val or "").strip())
     if not m:
@@ -774,44 +785,64 @@ class EtuPulseHandler(BaseHTTPRequestHandler):
 
                 if path == "/api/lk/medical":
                     profile = lk_request("GET", "/api/profile/current", lk_cookie=lk_cookie)
+                    if not isinstance(profile, dict):
+                        profile = {}
                     uid = profile.get("id") or (profile.get("user") or {}).get("id")
                     if not uid:
                         self.send_json(200, {"active": [], "entries": [], "exemption": None})
                         return
                     enc_uid = urllib.parse.quote(str(uid))
-                    active_raw = lk_request("GET", f"/api/medical-document/active/user/{enc_uid}?page=1", lk_cookie=lk_cookie)
+                    try:
+                        active_raw = lk_request("GET", f"/api/medical-document/active/user/{enc_uid}?page=1", lk_cookie=lk_cookie)
+                    except PermissionError:
+                        raise
+                    except Exception:
+                        active_raw = {}
                     try:
                         entries_raw = lk_request("GET", f"/api/medical-document/user/{enc_uid}?page=1", lk_cookie=lk_cookie)
+                    except PermissionError:
+                        raise
                     except Exception:
                         entries_raw = {}
 
                     def norm_med(payload):
-                        arr = payload.get("data") if isinstance(payload, dict) else payload
-                        if not isinstance(arr, list):
-                            return []
+                        arr = extract_list(payload, "data")
                         return [x for x in arr if isinstance(x, dict) and x.get("id") != -1]
 
+                    raw_active = [x for x in extract_list(active_raw, "data") if isinstance(x, dict)]
                     active = norm_med(active_raw)
                     entries = norm_med(entries_raw)
                     exemption = None
-                    if active:
-                        first = active[0]
-                        st = first.get("student") or {}
-                        wk = first.get("worker") or {}
-                        exemption = st.get("fluorography_medical_exemption") or wk.get("fluorography_medical_exemption")
+                    for item in raw_active:
+                        st = item.get("student")
+                        wk = item.get("worker")
+                        ex = (st.get("fluorography_medical_exemption") if isinstance(st, dict) else None) or (
+                            wk.get("fluorography_medical_exemption") if isinstance(wk, dict) else None
+                        )
+                        if ex:
+                            exemption = ex
+                            break
                     self.send_json(200, {"active": active, "entries": entries, "exemption": exemption})
                     return
 
                 if path == "/api/lk/gradebook":
                     profile = lk_request("GET", "/api/profile/current", lk_cookie=lk_cookie)
-                    educations = profile.get("educations") or []
+                    if not isinstance(profile, dict):
+                        profile = {}
+                    raw_edus = profile.get("educations")
+                    educations = [e for e in raw_edus if isinstance(e, dict)] if isinstance(raw_edus, list) else []
                     req_edu_id = (qs.get("educationId") or [""])[0].strip()
                     edu_id = None
                     if req_edu_id and req_edu_id.isdigit():
                         edu_id = int(req_edu_id)
                     else:
                         active = next(
-                            (e for e in educations if (e.get("dict_education_statuses") or {}).get("id") in (1, 2)),
+                            (
+                                e
+                                for e in educations
+                                if isinstance(e.get("dict_education_statuses"), dict)
+                                and e["dict_education_statuses"].get("id") in (1, 2)
+                            ),
                             educations[0] if educations else None,
                         )
                         if active:
@@ -819,34 +850,56 @@ class EtuPulseHandler(BaseHTTPRequestHandler):
 
                     grades_data = {}
                     if edu_id is not None:
-                        grades_data = lk_request("GET", f"/api/education/{edu_id}/grades", lk_cookie=lk_cookie)
+                        try:
+                            gd = lk_request("GET", f"/api/education/{edu_id}/grades", lk_cookie=lk_cookie)
+                            if isinstance(gd, dict):
+                                grades_data = gd
+                        except PermissionError:
+                            raise
+                        except Exception:
+                            grades_data = {}
+                    grades_list = grades_data.get("grades")
+                    tickets_list = grades_data.get("regrade_tickets")
                     self.send_json(200, {
                         "educations": educations,
                         "educationId": edu_id,
-                        "grades": grades_data.get("grades") or [],
-                        "regradeTickets": grades_data.get("regrade_tickets") or [],
+                        "grades": grades_list if isinstance(grades_list, list) else [],
+                        "regradeTickets": tickets_list if isinstance(tickets_list, list) else [],
                     })
                     return
 
                 if path == "/api/lk/hostel":
-                    contracts = lk_request("GET", "/api/hostel-accommodation-contracts", lk_cookie=lk_cookie)
-                    if not isinstance(contracts, list) or not contracts:
+                    try:
+                        raw_contracts = lk_request("GET", "/api/hostel-accommodation-contracts", lk_cookie=lk_cookie)
+                    except PermissionError:
+                        raise
+                    except Exception:
+                        raw_contracts = []
+                    contracts = extract_list(raw_contracts, "data", "contracts")
+                    if not contracts:
                         try:
                             alt = lk_request("GET", "/api/hostel-contracts", lk_cookie=lk_cookie)
-                            if isinstance(alt, list) and alt:
-                                contracts = alt
+                            contracts = extract_list(alt, "data", "contracts")
+                        except PermissionError:
+                            raise
                         except Exception:
-                            pass
+                            contracts = []
                     enriched = []
-                    for c in (contracts if isinstance(contracts, list) else []):
+                    for c in contracts:
+                        if not isinstance(c, dict):
+                            continue
                         c_copy = dict(c)
                         cid = c.get("id")
                         ops = {}
-                        if cid is not None:
+                        if cid is not None and str(cid).strip() != "":
                             try:
-                                ops = lk_request(
+                                raw_ops = lk_request(
                                     "GET", f"/api/hostel-accommodation-contracts/{cid}/operations", lk_cookie=lk_cookie
                                 )
+                                if isinstance(raw_ops, dict):
+                                    ops = raw_ops
+                            except PermissionError:
+                                raise
                             except Exception:
                                 ops = {}
                         c_copy["operations"] = ops
@@ -855,20 +908,30 @@ class EtuPulseHandler(BaseHTTPRequestHandler):
                     return
 
                 if path == "/api/lk/scholarships":
-                    paygrounds = lk_request("GET", "/api/scholarships", lk_cookie=lk_cookie)
+                    try:
+                        raw_pg = lk_request("GET", "/api/scholarships", lk_cookie=lk_cookie)
+                    except PermissionError:
+                        raise
+                    except Exception:
+                        raw_pg = []
+                    paygrounds = extract_list(raw_pg, "data", "scholarships")
                     items = []
-                    if isinstance(paygrounds, list):
-                        for pg in paygrounds[:5]:
-                            pg_copy = dict(pg)
-                            pid = pg.get("id")
-                            pays = []
-                            if pid is not None:
-                                try:
-                                    pays = lk_request("GET", f"/api/scholarships/{pid}/pays", lk_cookie=lk_cookie)
-                                except Exception:
-                                    pays = []
-                            pg_copy["pays"] = pays if isinstance(pays, list) else []
-                            items.append(pg_copy)
+                    for pg in paygrounds[:5]:
+                        if not isinstance(pg, dict):
+                            continue
+                        pg_copy = dict(pg)
+                        pid = pg.get("id")
+                        pays = []
+                        if pid is not None and str(pid).strip() != "":
+                            try:
+                                raw_pays = lk_request("GET", f"/api/scholarships/{pid}/pays", lk_cookie=lk_cookie)
+                                pays = extract_list(raw_pays, "data", "pays")
+                            except PermissionError:
+                                raise
+                            except Exception:
+                                pays = []
+                        pg_copy["pays"] = pays
+                        items.append(pg_copy)
                     self.send_json(200, {"scholarships": items})
                     return
 

@@ -332,6 +332,19 @@ function isNativeApp() {
   return !!(window.EtuAndroid || (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.etuBridge));
 }
 
+function isLocalHostOrigin() {
+  const host = (window.location.hostname || "").toLowerCase();
+  if (!host) return false;
+  if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]" || host.endsWith(".local")) {
+    return true;
+  }
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  const m172 = host.match(/^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  return false;
+}
+
 window.__etuNativeResolveBase64 = function (id, status, base64Str) {
   const entry = __nativePending.get(id);
   if (!entry) return;
@@ -478,6 +491,7 @@ async function syncNativeSchedule(showToast = false) {
 }
 
 async function loadServerInfo() {
+  if (isNativeApp() || !isLocalHostOrigin()) return;
   try {
     state.serverInfo = await apiFetch("/api/info");
   } catch {}
@@ -2052,7 +2066,7 @@ function renderFreeRoomsMode(main, modeSeg) {
   else if (state.roomsLastBuildings) buildings = state.roomsLastBuildings;
 
   const slotChips = `
-    <div class="year-chips">
+    <div class="year-chips rooms-chips">
       <button class="year-chip ${state.roomsSlot === "now" ? "active" : ""}" data-rslot="now" type="button">🟢 Сейчас</button>
       ${ETU_TIME_SLOTS.map(
         (sl) =>
@@ -2062,7 +2076,7 @@ function renderFreeRoomsMode(main, modeSeg) {
   `;
 
   const bldChips = buildings.length
-    ? `<div class="year-chips">
+    ? `<div class="year-chips rooms-chips">
         <button class="year-chip ${state.roomsBuilding === "all" ? "active" : ""}" data-rbld="all" type="button">Все корпуса</button>
         ${buildings
           .map(
@@ -2074,7 +2088,7 @@ function renderFreeRoomsMode(main, modeSeg) {
     : "";
 
   const typeChips = `
-    <div class="year-chips">
+    <div class="year-chips rooms-chips">
       ${[
         ["all", "Любой тип"],
         ["general", "Общие (не каф.)"],
@@ -2919,13 +2933,18 @@ function computeGpa(gradesTree) {
   let cnt = 0;
   let totalGrades = 0;
   let debts = 0;
-  for (const yr of gradesTree || []) {
-    for (const sess of yr.sessions || []) {
-      for (const eg of sess.edu_groups || []) {
-        for (const g of eg.grades || []) {
+  const yearsArr = Array.isArray(gradesTree) ? gradesTree : [];
+  for (const yr of yearsArr) {
+    if (!yr || typeof yr !== "object") continue;
+    for (const sess of Array.isArray(yr.sessions) ? yr.sessions : []) {
+      if (!sess || typeof sess !== "object") continue;
+      for (const eg of Array.isArray(sess.edu_groups) ? sess.edu_groups : []) {
+        if (!eg || typeof eg !== "object") continue;
+        for (const g of Array.isArray(eg.grades) ? eg.grades : []) {
+          if (!g || typeof g !== "object") continue;
           totalGrades++;
           if (g.has_debt) debts++;
-          const gr = (g.grade || "").toLowerCase();
+          const gr = String(g.grade || "").toLowerCase();
           if (gr.includes("отлич")) { sum += 5; cnt++; }
           else if (gr.includes("хорош")) { sum += 4; cnt++; }
           else if (gr.includes("удовлет")) { sum += 3; cnt++; }
@@ -2961,11 +2980,12 @@ async function openGradebookSheet() {
       return;
     }
   }
-  const gb = state.lkGradebook;
-  const years = (gb.grades || [])
+  const gb = state.lkGradebook || {};
+  const rawGrades = Array.isArray(gb.grades) ? gb.grades.filter((y) => y && typeof y === "object") : [];
+  const years = rawGrades
     .slice()
-    .sort((a, b) => (parseInt(b.name, 10) || 0) - (parseInt(a.name, 10) || 0));
-  const tickets = gb.regradeTickets || [];
+    .sort((a, b) => (parseInt(b?.name, 10) || 0) - (parseInt(a?.name, 10) || 0));
+  const tickets = Array.isArray(gb.regradeTickets) ? gb.regradeTickets : [];
   const stats = computeGpa(years);
   let selectedYearIdx = 0;
 
@@ -2989,7 +3009,7 @@ async function openGradebookSheet() {
               ${years
                 .map(
                   (y, idx) =>
-                    `<button class="year-chip ${idx === selectedYearIdx ? "active" : ""}" type="button" data-yidx="${idx}">${esc(y.name)}</button>`
+                    `<button class="year-chip ${idx === selectedYearIdx ? "active" : ""}" type="button" data-yidx="${idx}">${esc(y.name || `Год ${idx + 1}`)}</button>`
                 )
                 .join("")}
             </div>`
@@ -2999,20 +3019,23 @@ async function openGradebookSheet() {
         ${
           !yr
             ? `<div class="center muted" style="padding:20px;">Оценки пока отсутствуют</div>`
-            : (yr.sessions || [])
+            : (Array.isArray(yr.sessions) ? yr.sessions : [])
+                .filter((s) => s && typeof s === "object")
                 .map(
                   (sess) => `
                 <div class="small muted" style="font-weight:700;margin:8px 0 4px;">${esc(sess.name || `Сессия ${sess.number || ""}`)}</div>
-                ${(sess.edu_groups || [])
+                ${(Array.isArray(sess.edu_groups) ? sess.edu_groups : [])
+                  .filter((eg) => eg && typeof eg === "object")
                   .map(
                     (eg) => `
                   <div class="card" style="padding:4px 12px;margin-bottom:8px;">
-                    ${(eg.grades || [])
+                    ${(Array.isArray(eg.grades) ? eg.grades : [])
+                      .filter((g) => g && typeof g === "object")
                       .map(
                         (g) => `
                       <div class="list-item">
                         <div style="min-width:0;">
-                          <div style="font-size:13px;font-weight:700;">${esc(g.name)}</div>
+                          <div style="font-size:13px;font-weight:700;">${esc(g.name || "Дисциплина")}</div>
                           <div class="small muted">
                             ${esc(g.type || "")}${g.teacher?.initials ? ` • ${esc(g.teacher.initials)}` : ""}${g.zets ? ` • ${g.zets} ЗЕТ` : ""}
                           </div>
@@ -3062,6 +3085,23 @@ function formatMonthKey(mk) {
   return `${names[m] || parts[0]} ${parts[1]}`;
 }
 
+function hasHostelData(c) {
+  if (!c || typeof c !== "object") return false;
+  const hasRoom = Boolean(c.dormitory || c.hostel_number || c.room || c.hostel_room);
+  const hasContract = Boolean(c.number || (c.id !== undefined && c.id !== null && String(c.id).trim() !== ""));
+  const hasBalance = c.balance !== undefined && c.balance !== null && c.balance !== "" && Number.isFinite(Number(c.balance));
+  return hasRoom || hasContract || hasBalance;
+}
+
+function hostelDormLabel(c) {
+  const dorm = c?.dormitory || (c?.hostel_number ? `№${c.hostel_number}` : "");
+  const room = c?.room || c?.hostel_room || "";
+  const parts = [];
+  if (dorm) parts.push(`Общ. ${dorm}`);
+  if (room) parts.push(`к. ${room}`);
+  return parts.join(", ");
+}
+
 async function openHostelSheet() {
   openSheet("Общежитие и баланс", (body) => {
     body.innerHTML = `<div class="center muted" style="padding:24px;">Загружаем данные...</div>`;
@@ -3074,7 +3114,8 @@ async function openHostelSheet() {
       return;
     }
   }
-  const contracts = state.lkHostel.contracts || [];
+  const rawContracts = Array.isArray(state.lkHostel?.contracts) ? state.lkHostel.contracts : [];
+  const contracts = rawContracts.filter(hasHostelData);
   const body = document.getElementById("sheet-body");
   if (!contracts.length) {
     body.innerHTML = `<div class="card center muted">Договоры на проживание в общежитии не найдены.</div>`;
@@ -3084,22 +3125,27 @@ async function openHostelSheet() {
     <div class="sheet-scroll-list">
       ${contracts
         .map((c) => {
-          const bal = Number(c.balance ?? 0);
-          const mPay = Number(c.monthly_payment ?? 0);
-          const dorm = c.dormitory || (c.hostel_number ? `№${c.hostel_number}` : "—");
-          const room = c.room || c.hostel_room || "—";
-          const opsObj = c.operations || {};
+          const hasBal = c.balance !== undefined && c.balance !== null && c.balance !== "" && Number.isFinite(Number(c.balance));
+          const bal = hasBal ? Number(c.balance) : null;
+          const hasMPay = c.monthly_payment !== undefined && c.monthly_payment !== null && c.monthly_payment !== "" && Number.isFinite(Number(c.monthly_payment));
+          const mPay = hasMPay ? Number(c.monthly_payment) : 0;
+          const dorm = c.dormitory || (c.hostel_number ? `№${c.hostel_number}` : "");
+          const room = c.room || c.hostel_room || "";
+          const placeTitle = [dorm ? `Общежитие ${dorm}` : "Общежитие", room ? `комн. ${room}` : ""].filter(Boolean).join(", ");
+          const datesTxt = c.active_from || c.active_until ? ` (${c.active_from || "—"} – ${c.active_until || "—"})` : "";
+          const opsObj = c.operations && typeof c.operations === "object" && !Array.isArray(c.operations) ? c.operations : {};
           const monthKeys = Object.keys(opsObj).sort((a, b) => parseMonthKey(b) - parseMonthKey(a));
+          const balColor = bal === null ? "var(--text)" : bal >= mPay ? "var(--green)" : "var(--red)";
           return `
             <div class="card">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
                 <div>
-                  <div style="font-weight:700;font-size:15px;">Общежитие ${esc(dorm)}, комн. ${esc(room)}</div>
-                  <div class="small muted">Договор ${esc(c.number || "")} (${esc(c.active_from || "")} – ${esc(c.active_until || "")})</div>
+                  <div style="font-weight:700;font-size:15px;">${esc(placeTitle)}</div>
+                  ${c.number || datesTxt ? `<div class="small muted">Договор ${esc(c.number || "—")}${esc(datesTxt)}</div>` : ""}
                 </div>
-                <b style="font-size:18px;color:${bal >= mPay ? "var(--green)" : "var(--red)"};">${bal} ₽</b>
+                <b style="font-size:18px;color:${balColor};">${bal !== null ? `${bal} ₽` : "—"}</b>
               </div>
-              <div class="small muted" style="margin-top:6px;">Ежемесячный платёж: <b>${mPay} ₽</b></div>
+              ${hasMPay ? `<div class="small muted" style="margin-top:6px;">Ежемесячный платёж: <b>${mPay} ₽</b></div>` : ""}
               <a class="btn btn-primary btn-full" href="https://lk.etu.ru/pay/" target="_blank" rel="noopener" style="margin-top:10px;text-decoration:none;">Пополнить баланс на lk.etu.ru ↗</a>
               <div class="small muted" style="margin-top:6px;">Обновление баланса происходит в течение суток после оплаты.</div>
             </div>
@@ -3109,8 +3155,8 @@ async function openHostelSheet() {
                    <div class="card" style="padding:4px 12px;">
                      ${monthKeys
                        .map((mk) => {
-                         const mData = opsObj[mk] || {};
-                         const items = mData.operations || [];
+                         const mData = opsObj[mk] && typeof opsObj[mk] === "object" ? opsObj[mk] : {};
+                         const items = Array.isArray(mData.operations) ? mData.operations : [];
                          return `
                            <div class="list-item" style="flex-direction:column;align-items:stretch;gap:4px;">
                              <div style="display:flex;justify-content:space-between;font-weight:700;font-size:13px;">
@@ -3121,11 +3167,12 @@ async function openHostelSheet() {
                              </div>
                              ${items
                                .map((op) => {
+                                 if (!op || typeof op !== "object") return "";
                                  const detail = op.purpose === "Оплата" && op.operation_date ? op.operation_date : op.purpose;
                                  return `
                                <div style="display:flex;justify-content:space-between;font-size:12px;" class="muted">
                                  <span>${esc(op.type || "")}${detail ? ` (${esc(detail)})` : ""}</span>
-                                 <b style="color:${Number(op.sum) >= 0 ? "var(--green)" : "var(--text)"};">${op.sum} ₽</b>
+                                 <b style="color:${Number(op.sum) >= 0 ? "var(--green)" : "var(--text)"};">${esc(op.sum ?? 0)} ₽</b>
                                </div>
                              `;
                                })
@@ -3765,23 +3812,24 @@ function medicalTileSummary() {
       color: "",
     };
   }
-  const active = state.lkMedical.active || [];
+  const active = (Array.isArray(state.lkMedical.active) ? state.lkMedical.active : []).filter((d) => d && typeof d === "object");
   const doc = active.find((d) => d.dict_medical_document_type_id === 1) || active[0];
   if (doc) {
     const st = MED_STATUSES[doc.dict_medical_document_status_id] || { label: "Действует", color: "var(--green)" };
     const tName = MED_TYPES[doc.dict_medical_document_type_id]?.short || "Документ";
     const expStr = formatShortDateRu(doc.expiration_date);
-    const daysLeft = daysUntilDate(doc.expiration_date);
+    const hasExp = expStr !== "—";
+    const daysLeft = hasExp ? daysUntilDate(doc.expiration_date) : null;
     const leftTxt = daysLeft === null ? "" : daysLeft >= 0 ? ` • ост. ${daysLeft} дн.` : " • истёк";
     const col = daysLeft !== null && daysLeft < 0 ? "var(--red)" : daysLeft !== null && daysLeft <= 30 ? "var(--orange)" : st.color;
     return {
-      val: `до ${expStr}`,
+      val: hasExp ? `до ${expStr}` : st.label,
       sub: `${tName} • ${st.label}${leftTxt}`,
       color: col,
     };
   }
   const ex = state.lkMedical.exemption;
-  if (ex && ex.endda) {
+  if (ex && typeof ex === "object" && ex.endda) {
     return {
       val: "Медотвод",
       sub: `ФЛГ до ${formatShortDateRu(ex.endda)}`,
@@ -3809,9 +3857,9 @@ async function openMedicalSheet() {
     }
   }
   const med = state.lkMedical || { active: [], entries: [], exemption: null };
-  const active = med.active || [];
-  const entries = med.entries || [];
-  const ex = med.exemption;
+  const active = (Array.isArray(med.active) ? med.active : []).filter((d) => d && typeof d === "object");
+  const entries = (Array.isArray(med.entries) ? med.entries : []).filter((e) => e && typeof e === "object");
+  const ex = med.exemption && typeof med.exemption === "object" ? med.exemption : null;
   const body = document.getElementById("sheet-body");
 
   body.innerHTML = `
@@ -3835,7 +3883,8 @@ async function openMedicalSheet() {
                 const typeInfo = MED_TYPES[d.dict_medical_document_type_id] || { full: "Медицинский документ" };
                 const st = MED_STATUSES[d.dict_medical_document_status_id] || { label: "Статус неизвестен", pill: "pill-gray" };
                 const exp = formatShortDateRu(d.expiration_date);
-                const daysLeft = daysUntilDate(d.expiration_date);
+                const hasExp = exp !== "—";
+                const daysLeft = hasExp ? daysUntilDate(d.expiration_date) : null;
                 const leftTxt =
                   daysLeft === null
                     ? ""
@@ -3849,7 +3898,7 @@ async function openMedicalSheet() {
                     <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
                       <div style="min-width:0;">
                         <div style="font-weight:700;font-size:14px;">${esc(typeInfo.full)}</div>
-                        <div class="small muted" style="margin-top:3px;">Действует до <b>${esc(exp)}</b>${leftTxt ? ` • ${esc(leftTxt)}` : ""}</div>
+                        <div class="small muted" style="margin-top:3px;">${hasExp ? `Действует до <b>${esc(exp)}</b>` : "Срок не указан"}${leftTxt ? ` • ${esc(leftTxt)}` : ""}</div>
                       </div>
                       <span class="pill ${st.pill}" style="flex-shrink:0;">${esc(st.label)}</span>
                     </div>
@@ -3956,9 +4005,12 @@ function renderProfile(main) {
     return;
   }
   const isStandalone =
-    isNativeApp() || window.navigator.standalone === true || window.matchMedia("(display-mode: standalone)").matches;
+    isNativeApp() ||
+    window.navigator.standalone === true ||
+    window.matchMedia("(display-mode: standalone)").matches ||
+    window.matchMedia("(display-mode: fullscreen)").matches;
 
-  const installCard = !isStandalone
+  const installCard = !isStandalone && isLocalHostOrigin()
     ? `<div class="card">
         <div style="font-weight:700;font-size:15px;">📲 Установить как приложение на iPhone</div>
         <p class="small muted" style="margin:6px 0 0;">
@@ -4008,10 +4060,19 @@ function renderProfile(main) {
         loadLkData();
       }
       const gpaInfo = state.lkGradebook ? computeGpa(state.lkGradebook.grades) : null;
-      const hostelList = state.lkHostel?.contracts || [];
-      const firstHostel = hostelList[0];
-      const schList = state.lkScholarships?.scholarships || [];
-      const notifList = state.lkNotifications?.notifications || [];
+      const hostelList = (Array.isArray(state.lkHostel?.contracts) ? state.lkHostel.contracts : []).filter(hasHostelData);
+      const firstHostel = hostelList[0] || null;
+      const hostelBalValid =
+        firstHostel &&
+        firstHostel.balance !== undefined &&
+        firstHostel.balance !== null &&
+        firstHostel.balance !== "" &&
+        Number.isFinite(Number(firstHostel.balance));
+      const hostelBalNum = hostelBalValid ? Number(firstHostel.balance) : null;
+      const hostelPayNum = Number(firstHostel?.monthly_payment ?? 0);
+      const hostelSub = firstHostel ? hostelDormLabel(firstHostel) || (firstHostel.number ? `Договор ${firstHostel.number}` : "Договор и баланс") : "";
+      const schList = Array.isArray(state.lkScholarships?.scholarships) ? state.lkScholarships.scholarships : [];
+      const notifList = Array.isArray(state.lkNotifications?.notifications) ? state.lkNotifications.notifications : [];
       const notifUnread = unreadNotificationsCount();
       const msgUnread = Number(state.lkCounters?.messages || 0);
       const annUnread = Number(state.lkCounters?.announcements || 0);
@@ -4028,15 +4089,17 @@ function renderProfile(main) {
             <div class="lk-tile-val">${gpaInfo ? gpaInfo.gpa : state.loading.lk ? "..." : "—"}</div>
             <div class="lk-tile-sub">${gpaInfo ? `Оценок: ${gpaInfo.totalGrades}${gpaInfo.debts ? ` • долги: ${gpaInfo.debts}` : ""}` : "Средний балл и оценки"}</div>
           </button>
-          <button class="lk-tile" id="lk-tile-hostel" type="button">
-            <div class="lk-tile-head"><span>🏠 Общежитие</span><span>›</span></div>
-            <div class="lk-tile-val" style="${firstHostel ? `color:${Number(firstHostel.balance) >= Number(firstHostel.monthly_payment) ? "var(--green)" : "var(--red)"};` : ""}">
-              ${firstHostel ? `${firstHostel.balance} ₽` : state.lkHostel ? "Нет" : state.loading.lk ? "..." : "—"}
-            </div>
-            <div class="lk-tile-sub">
-              ${firstHostel ? `Общ. ${firstHostel.dormitory || firstHostel.hostel_number || ""}, к. ${firstHostel.room || firstHostel.hostel_room || ""}` : "Договор и баланс"}
-            </div>
-          </button>
+          ${
+            firstHostel
+              ? `<button class="lk-tile" id="lk-tile-hostel" type="button">
+                  <div class="lk-tile-head"><span>🏠 Общежитие</span><span>›</span></div>
+                  <div class="lk-tile-val" style="${hostelBalNum !== null ? `color:${hostelBalNum >= hostelPayNum ? "var(--green)" : "var(--red)"};` : ""}">
+                    ${hostelBalNum !== null ? `${hostelBalNum} ₽` : "Открыть"}
+                  </div>
+                  <div class="lk-tile-sub">${esc(hostelSub)}</div>
+                </button>`
+              : ""
+          }
           <button class="lk-tile" id="lk-tile-msg" type="button">
             <div class="lk-tile-head"><span>💬 Сообщения</span><span>›</span></div>
             <div class="lk-tile-val" style="${msgUnread > 0 ? "color:var(--blue);" : ""}">
@@ -4072,7 +4135,7 @@ function renderProfile(main) {
           })()}
           ${
             schList.length
-              ? `<button class="lk-tile" id="lk-tile-sch" type="button" style="grid-column:1 / -1;">
+              ? `<button class="lk-tile" id="lk-tile-sch" type="button">
                   <div class="lk-tile-head"><span>💳 Стипендия</span><span>›</span></div>
                   <div class="lk-tile-val" style="color:var(--green);">${esc(schList[0].sum ?? 0)} ₽</div>
                   <div class="lk-tile-sub">${esc(schList[0].title || schList[0].name || "Назначенная выплата")}</div>

@@ -451,7 +451,7 @@ class EtuBackend(
         }
 
         if (path == "/api/lk/medical") {
-            val profile = JSONObject(lkRequest("/api/profile/current", lk))
+            val profile = parseJsonObjectSafe(lkRequest("/api/profile/current", lk))
             val uid = if (profile.has("id") && !profile.isNull("id")) {
                 profile.opt("id")?.toString()
             } else {
@@ -465,18 +465,23 @@ class EtuBackend(
                 }.toString()
             }
             val encUid = URLEncoder.encode(uid, "UTF-8")
-            val activeRaw = lkRequest("/api/medical-document/active/user/$encUid?page=1", lk)
-            val entriesRaw = runCatching { lkRequest("/api/medical-document/user/$encUid?page=1", lk) }.getOrNull()
+            val activeRaw = try {
+                lkRequest("/api/medical-document/active/user/$encUid?page=1", lk)
+            } catch (e: UnauthorizedException) {
+                throw e
+            } catch (_: Exception) {
+                ""
+            }
+            val entriesRaw = try {
+                lkRequest("/api/medical-document/user/$encUid?page=1", lk)
+            } catch (e: UnauthorizedException) {
+                throw e
+            } catch (_: Exception) {
+                ""
+            }
 
-            fun extractItems(rawStr: String?): JSONArray {
+            fun extractItems(arr: JSONArray): JSONArray {
                 val out = JSONArray()
-                if (rawStr.isNullOrBlank()) return out
-                val t = rawStr.trim()
-                val arr = when {
-                    t.startsWith("{") -> JSONObject(t).optJSONArray("data") ?: JSONArray()
-                    t.startsWith("[") -> JSONArray(t)
-                    else -> JSONArray()
-                }
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
                     if (obj.optInt("id", 0) != -1) out.put(obj)
@@ -484,15 +489,22 @@ class EtuBackend(
                 return out
             }
 
-            val active = extractItems(activeRaw)
-            val entries = extractItems(entriesRaw)
+            val rawActiveArr = parseJsonArrayFlexible(activeRaw, "data")
+            val active = extractItems(rawActiveArr)
+            val entries = extractItems(parseJsonArrayFlexible(entriesRaw, "data"))
             var exemption: Any = JSONObject.NULL
-            if (active.length() > 0) {
-                val first = active.optJSONObject(0)
-                val stEx = first?.optJSONObject("student")?.opt("fluorography_medical_exemption")
-                val wkEx = first?.optJSONObject("worker")?.opt("fluorography_medical_exemption")
-                if (stEx != null && stEx !== JSONObject.NULL) exemption = stEx
-                else if (wkEx != null && wkEx !== JSONObject.NULL) exemption = wkEx
+            for (i in 0 until rawActiveArr.length()) {
+                val first = rawActiveArr.optJSONObject(i) ?: continue
+                val stEx = first.optJSONObject("student")?.opt("fluorography_medical_exemption")
+                val wkEx = first.optJSONObject("worker")?.opt("fluorography_medical_exemption")
+                if (stEx != null && stEx !== JSONObject.NULL) {
+                    exemption = stEx
+                    break
+                }
+                if (wkEx != null && wkEx !== JSONObject.NULL) {
+                    exemption = wkEx
+                    break
+                }
             }
             return 200 to JSONObject().apply {
                 put("active", active)
@@ -502,23 +514,34 @@ class EtuBackend(
         }
 
         if (path == "/api/lk/gradebook") {
-            val profile = JSONObject(lkRequest("/api/profile/current", lk))
+            val profile = parseJsonObjectSafe(lkRequest("/api/profile/current", lk))
             val educations = profile.optJSONArray("educations") ?: JSONArray()
             val reqEdu = uri.getQueryParameter("educationId")?.toIntOrNull()
             var eduId: Int? = reqEdu
             if (eduId == null && educations.length() > 0) {
                 for (i in 0 until educations.length()) {
-                    val ed = educations.getJSONObject(i)
+                    val ed = educations.optJSONObject(i) ?: continue
                     val stId = ed.optJSONObject("dict_education_statuses")?.optInt("id", -1) ?: -1
-                    if (stId == 1 || stId == 2) {
+                    if ((stId == 1 || stId == 2) && ed.has("id") && !ed.isNull("id")) {
                         eduId = ed.optInt("id")
                         break
                     }
                 }
-                if (eduId == null) eduId = educations.getJSONObject(0).optInt("id")
+                if (eduId == null) {
+                    val firstEd = educations.optJSONObject(0)
+                    if (firstEd != null && firstEd.has("id") && !firstEd.isNull("id")) {
+                        eduId = firstEd.optInt("id")
+                    }
+                }
             }
             val gradesJson = if (eduId != null) {
-                JSONObject(lkRequest("/api/education/$eduId/grades", lk))
+                try {
+                    parseJsonObjectSafe(lkRequest("/api/education/$eduId/grades", lk))
+                } catch (e: UnauthorizedException) {
+                    throw e
+                } catch (_: Exception) {
+                    JSONObject()
+                }
             } else {
                 JSONObject()
             }
@@ -532,21 +555,39 @@ class EtuBackend(
         }
 
         if (path == "/api/lk/hostel") {
-            var contracts = JSONArray(lkRequest("/api/hostel-accommodation-contracts", lk))
+            var contracts = try {
+                parseJsonArrayFlexible(lkRequest("/api/hostel-accommodation-contracts", lk), "data", "contracts")
+            } catch (e: UnauthorizedException) {
+                throw e
+            } catch (_: Exception) {
+                JSONArray()
+            }
             if (contracts.length() == 0) {
-                runCatching {
-                    val alt = JSONArray(lkRequest("/api/hostel-contracts", lk))
-                    if (alt.length() > 0) contracts = alt
+                contracts = try {
+                    parseJsonArrayFlexible(lkRequest("/api/hostel-contracts", lk), "data", "contracts")
+                } catch (e: UnauthorizedException) {
+                    throw e
+                } catch (_: Exception) {
+                    JSONArray()
                 }
             }
             val enriched = JSONArray()
             for (i in 0 until contracts.length()) {
-                val cObj = JSONObject(contracts.getJSONObject(i).toString())
-                val cid = cObj.opt("id")
-                val ops = if (cid != null) {
-                    runCatching {
-                        JSONObject(lkRequest("/api/hostel-accommodation-contracts/$cid/operations", lk))
-                    }.getOrElse { JSONObject() }
+                val rawObj = contracts.optJSONObject(i) ?: continue
+                val cObj = JSONObject(rawObj.toString())
+                val cid = if (cObj.has("id") && !cObj.isNull("id")) {
+                    cObj.opt("id")?.toString()?.trim().orEmpty()
+                } else {
+                    ""
+                }
+                val ops = if (cid.isNotEmpty()) {
+                    try {
+                        parseJsonObjectSafe(lkRequest("/api/hostel-accommodation-contracts/$cid/operations", lk))
+                    } catch (e: UnauthorizedException) {
+                        throw e
+                    } catch (_: Exception) {
+                        JSONObject()
+                    }
                 } else {
                     JSONObject()
                 }
@@ -557,16 +598,31 @@ class EtuBackend(
         }
 
         if (path == "/api/lk/scholarships") {
-            val paygrounds = JSONArray(lkRequest("/api/scholarships", lk))
+            val paygrounds = try {
+                parseJsonArrayFlexible(lkRequest("/api/scholarships", lk), "data", "scholarships")
+            } catch (e: UnauthorizedException) {
+                throw e
+            } catch (_: Exception) {
+                JSONArray()
+            }
             val items = JSONArray()
             val limit = minOf(paygrounds.length(), 5)
             for (i in 0 until limit) {
-                val pg = JSONObject(paygrounds.getJSONObject(i).toString())
-                val pid = pg.opt("id")
-                val pays = if (pid != null) {
-                    runCatching {
-                        JSONArray(lkRequest("/api/scholarships/$pid/pays", lk))
-                    }.getOrElse { JSONArray() }
+                val rawPg = paygrounds.optJSONObject(i) ?: continue
+                val pg = JSONObject(rawPg.toString())
+                val pid = if (pg.has("id") && !pg.isNull("id")) {
+                    pg.opt("id")?.toString()?.trim().orEmpty()
+                } else {
+                    ""
+                }
+                val pays = if (pid.isNotEmpty()) {
+                    try {
+                        parseJsonArrayFlexible(lkRequest("/api/scholarships/$pid/pays", lk), "data", "pays")
+                    } catch (e: UnauthorizedException) {
+                        throw e
+                    } catch (_: Exception) {
+                        JSONArray()
+                    }
                 } else {
                     JSONArray()
                 }
@@ -988,6 +1044,28 @@ class EtuBackend(
             return pag to items
         }
         return JSONObject() to JSONArray()
+    }
+
+    private fun parseJsonObjectSafe(raw: String?): JSONObject {
+        val t = raw?.trim().orEmpty()
+        if (!t.startsWith("{")) return JSONObject()
+        return runCatching { JSONObject(t) }.getOrElse { JSONObject() }
+    }
+
+    private fun parseJsonArrayFlexible(raw: String?, vararg keys: String): JSONArray {
+        val t = raw?.trim().orEmpty()
+        if (t.isEmpty()) return JSONArray()
+        if (t.startsWith("[")) {
+            return runCatching { JSONArray(t) }.getOrElse { JSONArray() }
+        }
+        if (t.startsWith("{")) {
+            val obj = parseJsonObjectSafe(t)
+            for (k in keys) {
+                val arr = obj.optJSONArray(k)
+                if (arr != null) return arr
+            }
+        }
+        return JSONArray()
     }
 
     private fun lkCsrfHeaders(lkSess: String): MutableMap<String, String> {

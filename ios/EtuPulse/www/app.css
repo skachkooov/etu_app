@@ -126,7 +126,7 @@ html, body {
   width: 100%;
   max-width: 640px;
   margin: 0 auto;
-  padding: 12px 14px calc(86px + var(--safe-bottom));
+  padding: 12px 14px calc(92px + var(--safe-bottom));
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -138,13 +138,20 @@ html, body {
   right: 0;
   bottom: 0;
   z-index: 40;
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  padding: 6px 6px calc(6px + var(--safe-bottom));
+  padding-bottom: var(--safe-bottom);
   background: var(--bar-bg);
   backdrop-filter: saturate(180%) blur(20px);
   -webkit-backdrop-filter: saturate(180%) blur(20px);
   border-top: 1px solid var(--border);
+}
+
+.tab-bar-inner {
+  max-width: 600px;
+  width: 100%;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding: 6px 8px 8px;
 }
 
 .tab-btn {
@@ -155,9 +162,12 @@ html, body {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 2px;
-  min-height: 46px;
+  gap: 3px;
+  min-height: 52px;
+  padding: 4px 4px 6px;
+  margin: 0;
   font-size: 11px;
+  line-height: 1.2;
   font-weight: 600;
   cursor: pointer;
 }
@@ -171,8 +181,17 @@ html, body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  height: 22px;
   font-size: 19px;
-  line-height: 1.1;
+  line-height: 1;
+}
+
+.tab-label {
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
 }
 
 .tab-badge {
@@ -407,6 +426,10 @@ html, body {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
   gap: 10px;
+}
+
+.lk-grid > .lk-tile:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
 }
 
 .lk-tile {
@@ -836,9 +859,19 @@ body.sheet-open .tab-bar {
   display: flex;
   gap: 6px;
   overflow-x: auto;
-  padding: 2px 0;
+  padding: 2px 2px 4px;
+  scroll-padding-inline: 8px;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
+}
+
+@media (min-width: 560px) {
+  .year-chips.rooms-chips {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
 }
 
 .year-chips::-webkit-scrollbar {
