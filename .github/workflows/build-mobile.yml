@@ -1,0 +1,97 @@
+name: Build Android APK & iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    name: Build EtuPulse.apk
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sync shared web assets into Android
+        run: |
+          mkdir -p android/app/src/main/assets/www
+          cp -r static/* android/app/src/main/assets/www/
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build Debug APK (signed & ready to install)
+        working-directory: android
+        run: |
+          gradle :app:assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk ../EtuPulse.apk
+          ls -lh ../EtuPulse.apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EtuPulse-Android
+          path: EtuPulse.apk
+          retention-days: 30
+
+  build-ios:
+    name: Build EtuPulse.ipa
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sync shared web assets into iOS
+        run: |
+          mkdir -p ios/EtuPulse/www
+          cp -r static/* ios/EtuPulse/www/
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned Release app
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project EtuPulse.xcodeproj \
+            -scheme EtuPulse \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CONFIGURATION_BUILD_DIR="$PWD/build" \
+            build
+
+      - name: Package IPA
+        working-directory: ios
+        run: |
+          mkdir -p Payload
+          cp -R build/EtuPulse.app Payload/EtuPulse.app
+          zip -qr ../EtuPulse.ipa Payload
+          ls -lh ../EtuPulse.ipa
+
+      - name: Upload iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EtuPulse-iOS
+          path: EtuPulse.ipa
+          retention-days: 30
