@@ -96,6 +96,17 @@ class EtuBackend(context: Context) {
                     200 to cachedPublicGet("tsched:$tid", "$MOBILE_BASE/schedule?anyTeacherId=$enc")
                 }
 
+                path == "/api/public/free-rooms" && m == "GET" -> {
+                    val dayRaw = uri.getQueryParameter("day")?.trim()?.ifEmpty { "0" } ?: "0"
+                    val weekRaw = uri.getQueryParameter("week")?.trim()?.ifEmpty { "1" } ?: "1"
+                    val dayIdx = dayRaw.toIntOrNull()
+                    if (dayIdx == null || dayIdx !in 0..5) {
+                        return 400 to errJson("Некорректный день")
+                    }
+                    val weekStr = if (weekRaw == "2") "2" else "1"
+                    200 to buildFreeRooms(dayIdx, weekStr)
+                }
+
                 path == "/api/auth/me" && m == "GET" -> {
                     val c = attCookie ?: return 401 to errJson("Не авторизован")
                     val raw = attendanceRequest("GET", "/auth/current-user", c)
@@ -298,19 +309,105 @@ class EtuBackend(context: Context) {
     private fun handleLk(method: String, path: String, uri: Uri, bodyStr: String): Pair<Int, String> {
         val lk = lkCookie ?: return 401 to errJson("ЛК ЛЭТИ не подключён. Войдите заново через ETU ID.")
 
-        if (path == "/api/lk/notifications/read" && method == "POST") {
-            val body = JSONObject(bodyStr.ifBlank { "{}" })
-            val nid = body.optString("id", "").takeIf { !body.isNull("id") }?.trim().orEmpty()
-            val target = if (nid.isNotEmpty()) {
-                "/api/profile/notifications/read/${URLEncoder.encode(nid, "UTF-8")}"
-            } else {
-                "/api/profile/notifications/read"
+        if (method == "POST") {
+            if (path == "/api/lk/notifications/read") {
+                val body = JSONObject(bodyStr.ifBlank { "{}" })
+                val nid = body.optString("id", "").takeIf { !body.isNull("id") }?.trim().orEmpty()
+                val target = if (nid.isNotEmpty()) {
+                    "/api/profile/notifications/read/${URLEncoder.encode(nid, "UTF-8")}"
+                } else {
+                    "/api/profile/notifications/read"
+                }
+                lkPatch(target, lk)
+                return 200 to """{"ok":true}"""
             }
-            lkPatch(target, lk)
-            return 200 to """{"ok":true}"""
+
+            if (path == "/api/lk/messages/send") {
+                val body = JSONObject(bodyStr.ifBlank { "{}" })
+                val toId = body.opt("to")?.toString()?.trim().orEmpty()
+                val content = body.optString("content", "").takeIf { !body.isNull("content") }?.trim().orEmpty()
+                if (toId.isEmpty() || !toId.all { it.isDigit() } || content.isEmpty()) {
+                    return 400 to errJson("Укажите получателя и текст сообщения.")
+                }
+                return 200 to lkPostForm("/api/message/send", lk, mapOf("to" to toId, "content" to content))
+            }
+
+            if (path == "/api/lk/announcements/read") {
+                val body = JSONObject(bodyStr.ifBlank { "{}" })
+                val aid = body.opt("id")?.toString()?.trim().orEmpty()
+                if (aid.isEmpty() || !aid.all { it.isDigit() }) {
+                    return 400 to errJson("Не указано объявление")
+                }
+                lkPatch("/api/user-announcement/${URLEncoder.encode(aid, "UTF-8")}/read", lk)
+                return 200 to """{"ok":true}"""
+            }
+
+            return 404 to errJson("Неизвестный маршрут")
         }
 
         if (method != "GET") return 404 to errJson("Неизвестный маршрут")
+
+        if (path == "/api/lk/counters") {
+            val rawObj = JSONObject(lkRequest("/api/profile/menu_counters", lk))
+            val msgs = rawObj.optJSONObject("messages_to")?.optInt("count", 0) ?: 0
+            val anns = rawObj.optJSONObject("announcements")?.optInt("count", 0) ?: 0
+            return 200 to JSONObject().apply {
+                put("messages", msgs)
+                put("announcements", anns)
+                put("raw", rawObj)
+            }.toString()
+        }
+
+        if (path == "/api/lk/messages") {
+            val page = (uri.getQueryParameter("page")?.toIntOrNull() ?: 1).coerceAtLeast(1)
+            val profile = JSONObject(lkRequest("/api/profile/current", lk))
+            val myId = if (profile.has("id") && !profile.isNull("id")) {
+                profile.opt("id")
+            } else {
+                profile.optJSONObject("user")?.opt("id") ?: JSONObject.NULL
+            }
+            val raw = lkRequest("/api/message/dialogs?current_page=$page&page_size=25", lk).trim()
+            val (pag, dialogs) = parsePaginatedPair(raw, "dialogs")
+            return 200 to JSONObject().apply {
+                put("myUserId", myId)
+                put("pagination", pag)
+                put("dialogs", dialogs)
+            }.toString()
+        }
+
+        if (path.startsWith("/api/lk/messages/dialog/")) {
+            val uid = path.removePrefix("/api/lk/messages/dialog/").trim('/')
+            if (uid.isEmpty() || !uid.all { it.isDigit() }) {
+                return 400 to errJson("Не указан собеседник")
+            }
+            val page = (uri.getQueryParameter("page")?.toIntOrNull() ?: 1).coerceAtLeast(1)
+            val contact = runCatching {
+                JSONObject(lkRequest("/api/contact-list/contact-info/$uid", lk))
+            }.getOrElse { JSONObject() }
+            val raw = lkRequest("/api/message/with-user/$uid?id=$uid&current_page=$page&page_size=20", lk).trim()
+            val (pag, msgs) = parsePaginatedPair(raw, "messages")
+            return 200 to JSONObject().apply {
+                put("contact", contact)
+                put("pagination", pag)
+                put("messages", msgs)
+            }.toString()
+        }
+
+        if (path == "/api/lk/announcements") {
+            val page = (uri.getQueryParameter("page")?.toIntOrNull() ?: 1).coerceAtLeast(1)
+            val raw = lkRequest("/api/user-announcement?current_page=$page&page_size=30", lk).trim()
+            val (pag, items) = parsePaginatedPair(raw, "announcements")
+            var unread = 0
+            for (i in 0 until items.length()) {
+                val item = items.optJSONObject(i) ?: continue
+                if (item.optInt("is_read", 1) == 0) unread++
+            }
+            return 200 to JSONObject().apply {
+                put("pagination", pag)
+                put("announcements", items)
+                put("unreadCount", unread)
+            }.toString()
+        }
 
         if (path == "/api/lk/notifications") {
             val raw = lkRequest("/api/profile/notifications", lk).trim()
@@ -703,7 +800,132 @@ class EtuBackend(context: Context) {
         return res.body.ifBlank { "{}" }
     }
 
-    private fun lkPatch(path: String, lkSess: String): String {
+    private fun buildFreeRooms(dayIdx: Int, weekStr: String): String {
+        val cacheKey = "freerooms:$dayIdx:$weekStr"
+        val now = System.currentTimeMillis()
+        val cached = publicCache[cacheKey]
+        if (cached != null && now - cached.first < CACHE_TTL_MS) {
+            return cached.second
+        }
+
+        val dayCodes = arrayOf("MON", "TUE", "WED", "THU", "FRI", "SAT")
+        val dayCode = dayCodes[dayIdx]
+        val auds = JSONArray(cachedPublicGet("auditoriums", "$DIGITAL_GENERAL_BASE/dicts/auditoriums"))
+        val daySched = JSONObject(cachedPublicGet("daysched:$dayCode", "$MOBILE_BASE/schedule?weekDay=$dayCode"))
+
+        val busyMap = HashMap<String, MutableList<JSONObject>>()
+        val seenSlots = HashMap<String, HashSet<String>>()
+        val dayKey = dayIdx.toString()
+
+        val gKeys = daySched.keys()
+        while (gKeys.hasNext()) {
+            val gk = gKeys.next()
+            val lessons = daySched.optJSONObject(gk)
+                ?.optJSONObject("days")
+                ?.optJSONObject(dayKey)
+                ?.optJSONArray("lessons") ?: continue
+            for (i in 0 until lessons.length()) {
+                val l = lessons.optJSONObject(i) ?: continue
+                val lw = l.optString("week", "").takeIf { !l.isNull("week") }?.trim().orEmpty()
+                if (lw.isNotEmpty() && lw != "0" && lw != weekStr) continue
+                val rm = l.optString("room", "").takeIf { !l.isNull("room") }?.trim().orEmpty()
+                if (rm.isEmpty()) continue
+                val s = l.optString("start_time", "").trim()
+                val e = l.optString("end_time", "").trim()
+                val ss = if (l.has("start_time_seconds") && !l.isNull("start_time_seconds")) {
+                    l.optInt("start_time_seconds", -1).takeIf { it >= 0 }
+                } else parseHhmmSec(s)
+                val es = if (l.has("end_time_seconds") && !l.isNull("end_time_seconds")) {
+                    l.optInt("end_time_seconds", -1).takeIf { it >= 0 }
+                } else parseHhmmSec(e)
+                if (ss == null || es == null) continue
+
+                val slotKey = "$s|$e"
+                val set = seenSlots.getOrPut(rm) { HashSet() }
+                if (!set.add(slotKey)) continue
+                val list = busyMap.getOrPut(rm) { mutableListOf() }
+                list.add(JSONObject().apply {
+                    put("s", s)
+                    put("e", e)
+                    put("ss", ss)
+                    put("es", es)
+                    put("n", l.optString("name", ""))
+                    put("t", l.optString("subjectType", ""))
+                })
+            }
+        }
+
+        val roomList = mutableListOf<Pair<Pair<Int, String>, JSONObject>>()
+        for (i in 0 until auds.length()) {
+            val a = auds.optJSONObject(i) ?: continue
+            val rawTypes = a.optJSONArray("auditoriumTypes") ?: JSONArray()
+            val types = JSONArray()
+            var isFake = false
+            for (j in 0 until rawTypes.length()) {
+                val t = rawTypes.optString(j, "")
+                if (t == "Fake") isFake = true
+                if (t.isNotEmpty()) types.put(t)
+            }
+            if (isFake) continue
+
+            val disp = a.optString("displayName", "").takeIf { !a.isNull("displayName") && it.isNotBlank() }
+                ?: a.optString("number", "").takeIf { !a.isNull("number") && it.isNotBlank() }
+                ?: continue
+            val rmDisp = disp.trim()
+            val rmNum = a.optString("number", "").takeIf { !a.isNull("number") }?.trim().orEmpty()
+            val busyList = (busyMap[rmDisp] ?: busyMap[rmNum])?.sortedBy { it.optInt("ss") } ?: emptyList()
+            val busyArr = JSONArray()
+            busyList.forEach { busyArr.put(it) }
+
+            val bld = a.optInt("buildingId", 0)
+            val item = JSONObject().apply {
+                put("name", rmDisp)
+                put("building", bld)
+                put("capacity", if (a.isNull("capacity")) JSONObject.NULL else a.opt("capacity"))
+                put("types", types)
+                put("comment", a.optString("comment", "").takeIf { !a.isNull("comment") } ?: "")
+                put("dept", a.optBoolean("departmentOwner", false))
+                put("repair", a.optBoolean("repair", false))
+                put("reserve", a.optBoolean("reserve", false))
+                put("busy", busyArr)
+            }
+            roomList.add((bld to rmDisp) to item)
+        }
+
+        roomList.sortWith(compareBy({ it.first.first }, { it.first.second }))
+        val roomsArr = JSONArray()
+        roomList.forEach { roomsArr.put(it.second) }
+        val resStr = JSONObject().apply {
+            put("day", dayIdx)
+            put("week", weekStr)
+            put("rooms", roomsArr)
+        }.toString()
+        publicCache[cacheKey] = now to resStr
+        return resStr
+    }
+
+    private fun parseHhmmSec(raw: String): Int? {
+        val m = Regex("""^(\d{1,2}):(\d{2})$""").matchEntire(raw.trim()) ?: return null
+        return m.groupValues[1].toInt() * 3600 + m.groupValues[2].toInt() * 60
+    }
+
+    private fun parsePaginatedPair(raw: String, fallbackKey: String): Pair<JSONObject, JSONArray> {
+        if (raw.startsWith("[")) {
+            val arr = JSONArray(raw)
+            val pag = if (arr.length() >= 1) arr.optJSONObject(0) ?: JSONObject() else JSONObject()
+            val items = if (arr.length() >= 2) arr.optJSONArray(1) ?: JSONArray() else JSONArray()
+            return pag to items
+        }
+        if (raw.startsWith("{")) {
+            val obj = JSONObject(raw)
+            val pag = obj.optJSONObject("pagination") ?: JSONObject()
+            val items = obj.optJSONArray(fallbackKey) ?: obj.optJSONArray("data") ?: JSONArray()
+            return pag to items
+        }
+        return JSONObject() to JSONArray()
+    }
+
+    private fun lkCsrfHeaders(lkSess: String): MutableMap<String, String> {
         val preRes = httpCall(
             method = "GET",
             url = "$LK_BASE/api/profile/menu_counters",
@@ -730,7 +952,11 @@ class EtuBackend(context: Context) {
             headers["X-XSRF-TOKEN"] = decoded
         }
         headers["Cookie"] = cookieStr
+        return headers
+    }
 
+    private fun lkPatch(path: String, lkSess: String): String {
+        val headers = lkCsrfHeaders(lkSess)
         val res = try {
             httpCall("PATCH", "$LK_BASE$path", headers = headers)
         } catch (_: ProtocolException) {
@@ -741,6 +967,22 @@ class EtuBackend(context: Context) {
                 body = """{"_method":"PATCH"}"""
             )
         }
+        if (res.code == 401 || res.code == 403) {
+            throw UnauthorizedException("Сессия ЛК ЛЭТИ истекла — перезайдите через ETU ID.")
+        }
+        if (res.code !in 200..299) {
+            throw RuntimeException("LK HTTP ${res.code}: ${res.body.take(200)}")
+        }
+        return res.body.ifBlank { "{}" }
+    }
+
+    private fun lkPostForm(path: String, lkSess: String, form: Map<String, String>): String {
+        val headers = lkCsrfHeaders(lkSess)
+        headers["Content-Type"] = "application/x-www-form-urlencoded; charset=utf-8"
+        val body = form.entries.joinToString("&") { (k, v) ->
+            "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
+        }
+        val res = httpCall("POST", "$LK_BASE$path", headers = headers, body = body)
         if (res.code == 401 || res.code == 403) {
             throw UnauthorizedException("Сессия ЛК ЛЭТИ истекла — перезайдите через ETU ID.")
         }

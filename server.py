@@ -372,7 +372,100 @@ def lk_request(method, path, lk_cookie, body=None, extra_headers=None):
         raise RuntimeError(f"LK HTTP {e.code}: {raw[:220]}")
 
 
-def lk_patch(path, lk_cookie):
+def parse_hhmm_sec(val):
+    m = re.match(r"^(\d{1,2}):(\d{2})$", str(val or "").strip())
+    if not m:
+        return None
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60
+
+
+DAY_CODES = ["MON", "TUE", "WED", "THU", "FRI", "SAT"]
+
+
+def build_free_rooms(day_idx, week_str):
+    cache_key = f"freerooms:{day_idx}:{week_str}"
+    now = time.time()
+    entry = PUBLIC_CACHE.get(cache_key)
+    if entry and (now - entry[0]) < CACHE_TTL_SECONDS:
+        return entry[1]
+
+    auds = cached_get_json("auditoriums", f"{DIGITAL_GENERAL_BASE}/dicts/auditoriums")
+    day_code = DAY_CODES[day_idx]
+    day_sched = cached_get_json(f"daysched:{day_code}", f"{MOBILE_BASE}/schedule?weekDay={day_code}")
+
+    busy_map = {}
+    seen_slots = {}
+    day_key = str(day_idx)
+    if isinstance(day_sched, dict):
+        for gdata in day_sched.values():
+            lessons = (((gdata or {}).get("days") or {}).get(day_key) or {}).get("lessons") or []
+            for l in lessons:
+                lw = str(l.get("week") or "").strip()
+                if lw and lw != "0" and lw != week_str:
+                    continue
+                rm = str(l.get("room") or "").strip()
+                if not rm:
+                    continue
+                s = str(l.get("start_time") or "").strip()
+                e = str(l.get("end_time") or "").strip()
+                ss = l.get("start_time_seconds")
+                es = l.get("end_time_seconds")
+                if not isinstance(ss, int):
+                    ss = parse_hhmm_sec(s)
+                if not isinstance(es, int):
+                    es = parse_hhmm_sec(e)
+                if ss is None or es is None:
+                    continue
+                slot_key = f"{s}|{e}"
+                if rm not in seen_slots:
+                    seen_slots[rm] = set()
+                    busy_map[rm] = []
+                if slot_key in seen_slots[rm]:
+                    continue
+                seen_slots[rm].add(slot_key)
+                busy_map[rm].append({
+                    "s": s,
+                    "e": e,
+                    "ss": ss,
+                    "es": es,
+                    "n": l.get("name") or "",
+                    "t": l.get("subjectType") or "",
+                })
+
+    for rm in busy_map:
+        busy_map[rm].sort(key=lambda x: x["ss"])
+
+    rooms = []
+    for a in (auds if isinstance(auds, list) else []):
+        types = [str(t) for t in (a.get("auditoriumTypes") or [])]
+        if "Fake" in types:
+            continue
+        disp = str(a.get("displayName") or a.get("number") or "").strip()
+        num = str(a.get("number") or "").strip()
+        if not disp:
+            continue
+        busy = busy_map.get(disp)
+        if busy is None and num:
+            busy = busy_map.get(num)
+        rooms.append({
+            "name": disp,
+            "building": a.get("buildingId") or 0,
+            "capacity": a.get("capacity"),
+            "types": types,
+            "comment": a.get("comment") or "",
+            "dept": bool(a.get("departmentOwner")),
+            "repair": bool(a.get("repair")),
+            "reserve": bool(a.get("reserve")),
+            "busy": busy or [],
+        })
+
+    rooms.sort(key=lambda r: (int(r["building"] or 0), r["name"]))
+    result = {"day": day_idx, "week": week_str, "rooms": rooms}
+    PUBLIC_CACHE[cache_key] = (now, result)
+    return result
+
+
+def lk_csrf_headers(lk_cookie):
     xsrf_raw = None
     pre_req = urllib.request.Request(
         f"{LK_BASE}/api/profile/menu_counters",
@@ -400,7 +493,19 @@ def lk_patch(path, lk_cookie):
         cookie_hdr += f"; XSRF-TOKEN={xsrf_raw}"
         headers["X-XSRF-TOKEN"] = urllib.parse.unquote(xsrf_raw)
     headers["Cookie"] = cookie_hdr
+    return headers
+
+
+def lk_patch(path, lk_cookie):
+    headers = lk_csrf_headers(lk_cookie)
     return lk_request("PATCH", path, lk_cookie=lk_cookie, extra_headers=headers)
+
+
+def lk_post_form(path, lk_cookie, form_dict):
+    headers = lk_csrf_headers(lk_cookie)
+    headers["Content-Type"] = "application/x-www-form-urlencoded; charset=utf-8"
+    encoded = urllib.parse.urlencode(form_dict).encode("utf-8")
+    return lk_request("POST", path, lk_cookie=lk_cookie, body=encoded, extra_headers=headers)
 
 
 def get_group_stats_cached(cookie, group_id):
@@ -604,6 +709,17 @@ class EtuPulseHandler(BaseHTTPRequestHandler):
                 self.send_json(200, data)
                 return
 
+            if path == "/api/public/free-rooms":
+                day_raw = (qs.get("day") or ["0"])[0].strip()
+                week_raw = (qs.get("week") or ["1"])[0].strip()
+                if not day_raw.isdigit() or not (0 <= int(day_raw) <= 5):
+                    self.send_json(400, {"error": "Некорректный день"})
+                    return
+                week_str = week_raw if week_raw in ("1", "2") else "1"
+                data = build_free_rooms(int(day_raw), week_str)
+                self.send_json(200, data)
+                return
+
             # --- Auth ---
             if path == "/api/auth/me":
                 cookie = self.get_session_cookie()
@@ -705,6 +821,76 @@ class EtuPulseHandler(BaseHTTPRequestHandler):
                     notifs = raw if isinstance(raw, list) else (raw.get("notifications") or raw.get("data") or [])
                     unread = sum(1 for n in notifs if isinstance(n, dict) and not n.get("read_at"))
                     self.send_json(200, {"notifications": notifs, "unreadCount": unread})
+                    return
+
+                if path == "/api/lk/counters":
+                    raw = lk_request("GET", "/api/profile/menu_counters", lk_cookie=lk_cookie)
+                    msgs = ((raw.get("messages_to") or {}).get("count") or 0) if isinstance(raw, dict) else 0
+                    anns = ((raw.get("announcements") or {}).get("count") or 0) if isinstance(raw, dict) else 0
+                    self.send_json(200, {"messages": msgs, "announcements": anns, "raw": raw})
+                    return
+
+                if path == "/api/lk/messages":
+                    page_raw = (qs.get("page") or ["1"])[0].strip()
+                    page = max(1, int(page_raw)) if page_raw.isdigit() else 1
+                    profile = lk_request("GET", "/api/profile/current", lk_cookie=lk_cookie)
+                    my_id = profile.get("id") or (profile.get("user") or {}).get("id")
+                    raw = lk_request(
+                        "GET",
+                        f"/api/message/dialogs?current_page={page}&page_size=25",
+                        lk_cookie=lk_cookie,
+                    )
+                    if isinstance(raw, list) and len(raw) >= 2:
+                        pag, dialogs = raw[0], raw[1]
+                    elif isinstance(raw, dict):
+                        pag, dialogs = raw.get("pagination") or {}, raw.get("dialogs") or raw.get("data") or []
+                    else:
+                        pag, dialogs = {}, []
+                    self.send_json(200, {"myUserId": my_id, "pagination": pag, "dialogs": dialogs})
+                    return
+
+                if path.startswith("/api/lk/messages/dialog/"):
+                    uid = path.split("/api/lk/messages/dialog/", 1)[1].strip("/")
+                    if not uid or not uid.isdigit():
+                        self.send_json(400, {"error": "Не указан собеседник"})
+                        return
+                    page_raw = (qs.get("page") or ["1"])[0].strip()
+                    page = max(1, int(page_raw)) if page_raw.isdigit() else 1
+                    contact = {}
+                    try:
+                        contact = lk_request("GET", f"/api/contact-list/contact-info/{uid}", lk_cookie=lk_cookie)
+                    except Exception:
+                        contact = {}
+                    raw = lk_request(
+                        "GET",
+                        f"/api/message/with-user/{uid}?id={uid}&current_page={page}&page_size=20",
+                        lk_cookie=lk_cookie,
+                    )
+                    if isinstance(raw, list) and len(raw) >= 2:
+                        pag, msgs = raw[0], raw[1]
+                    elif isinstance(raw, dict):
+                        pag, msgs = raw.get("pagination") or {}, raw.get("messages") or raw.get("data") or []
+                    else:
+                        pag, msgs = {}, []
+                    self.send_json(200, {"contact": contact, "pagination": pag, "messages": msgs})
+                    return
+
+                if path == "/api/lk/announcements":
+                    page_raw = (qs.get("page") or ["1"])[0].strip()
+                    page = max(1, int(page_raw)) if page_raw.isdigit() else 1
+                    raw = lk_request(
+                        "GET",
+                        f"/api/user-announcement?current_page={page}&page_size=30",
+                        lk_cookie=lk_cookie,
+                    )
+                    if isinstance(raw, list) and len(raw) >= 2:
+                        pag, items = raw[0], raw[1]
+                    elif isinstance(raw, dict):
+                        pag, items = raw.get("pagination") or {}, raw.get("announcements") or raw.get("data") or []
+                    else:
+                        pag, items = {}, []
+                    unread = sum(1 for a in items if isinstance(a, dict) and a.get("is_read") == 0)
+                    self.send_json(200, {"pagination": pag, "announcements": items, "unreadCount": unread})
                     return
 
                 self.send_json(404, {"error": "Неизвестный маршрут LK"})
@@ -838,19 +1024,43 @@ class EtuPulseHandler(BaseHTTPRequestHandler):
                 self.send_json(200, {"ok": True}, extra_headers=headers)
                 return
 
-            if path == "/api/lk/notifications/read":
+            if path.startswith("/api/lk/"):
                 lk_cookie = self.get_lk_cookie()
                 if not lk_cookie:
                     self.send_json(401, {"error": "ЛК ЛЭТИ не подключён. Войдите заново через ETU ID."})
                     return
-                nid = str(body.get("id") or "").strip()
-                target = (
-                    f"/api/profile/notifications/read/{urllib.parse.quote(nid)}"
-                    if nid
-                    else "/api/profile/notifications/read"
-                )
-                lk_patch(target, lk_cookie)
-                self.send_json(200, {"ok": True})
+
+                if path == "/api/lk/notifications/read":
+                    nid = str(body.get("id") or "").strip()
+                    target = (
+                        f"/api/profile/notifications/read/{urllib.parse.quote(nid)}"
+                        if nid
+                        else "/api/profile/notifications/read"
+                    )
+                    lk_patch(target, lk_cookie)
+                    self.send_json(200, {"ok": True})
+                    return
+
+                if path == "/api/lk/messages/send":
+                    to_id = str(body.get("to") or "").strip()
+                    content = str(body.get("content") or "").strip()
+                    if not to_id or not to_id.isdigit() or not content:
+                        self.send_json(400, {"error": "Укажите получателя и текст сообщения."})
+                        return
+                    res = lk_post_form("/api/message/send", lk_cookie, {"to": to_id, "content": content})
+                    self.send_json(200, res)
+                    return
+
+                if path == "/api/lk/announcements/read":
+                    aid = str(body.get("id") or "").strip()
+                    if not aid or not aid.isdigit():
+                        self.send_json(400, {"error": "Не указано объявление"})
+                        return
+                    lk_patch(f"/api/user-announcement/{urllib.parse.quote(aid)}/read", lk_cookie)
+                    self.send_json(200, {"ok": True})
+                    return
+
+                self.send_json(404, {"error": "Неизвестный маршрут LK"})
                 return
 
             cookie = self.get_session_cookie()

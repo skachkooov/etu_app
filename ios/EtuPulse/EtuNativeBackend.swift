@@ -90,6 +90,16 @@ actor EtuNativeBackend {
                 return (200, try await cachedPublicGet(key: "tsched:\(tid)", url: "\(mobileBase)/schedule?anyTeacherId=\(enc)"))
             }
 
+            if path == "/api/public/free-rooms" && m == "GET" {
+                let dayRaw = (queryParam(comps, "day") ?? "0").trimmingCharacters(in: .whitespacesAndNewlines)
+                let weekRaw = (queryParam(comps, "week") ?? "1").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let dayIdx = Int(dayRaw), (0...5).contains(dayIdx) else {
+                    return (400, errJSON("Некорректный день"))
+                }
+                let weekStr = (weekRaw == "2") ? "2" : "1"
+                return (200, try await buildFreeRooms(dayIdx: dayIdx, weekStr: weekStr))
+            }
+
             if path == "/api/auth/me" && m == "GET" {
                 guard let c = attCookie, !c.isEmpty else {
                     return (401, errJSON("Не авторизован"))
@@ -296,21 +306,99 @@ actor EtuNativeBackend {
             throw BackendError.unauthorized("ЛК ЛЭТИ не подключён. Войдите заново через ETU ID.")
         }
 
-        if path == "/api/lk/notifications/read" && method == "POST" {
-            let body = parseDict(bodyStr)
-            let nid = (body["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let target: String
-            if !nid.isEmpty {
-                let enc = nid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? nid
-                target = "/api/profile/notifications/read/\(enc)"
-            } else {
-                target = "/api/profile/notifications/read"
+        if method == "POST" {
+            if path == "/api/lk/notifications/read" {
+                let body = parseDict(bodyStr)
+                let nid = (body["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let target: String
+                if !nid.isEmpty {
+                    let enc = nid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? nid
+                    target = "/api/profile/notifications/read/\(enc)"
+                } else {
+                    target = "/api/profile/notifications/read"
+                }
+                _ = try await lkPatch(path: target, lkCookie: lk)
+                return (200, #"{"ok":true}"#)
             }
-            _ = try await lkPatch(path: target, lkCookie: lk)
-            return (200, #"{"ok":true}"#)
+
+            if path == "/api/lk/messages/send" {
+                let body = parseDict(bodyStr)
+                let toStr: String
+                if let toInt = body["to"] as? Int {
+                    toStr = String(toInt)
+                } else {
+                    toStr = (body["to"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                let content = (body["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if toStr.isEmpty || toStr.rangeOfCharacter(from: CharacterSet.decimalDigits.inverted) != nil || content.isEmpty {
+                    return (400, errJSON("Укажите получателя и текст сообщения."))
+                }
+                let res = try await lkPostForm(path: "/api/message/send", lkCookie: lk, form: ["to": toStr, "content": content])
+                return (200, res)
+            }
+
+            if path == "/api/lk/announcements/read" {
+                let body = parseDict(bodyStr)
+                let aidStr: String
+                if let aidInt = body["id"] as? Int {
+                    aidStr = String(aidInt)
+                } else {
+                    aidStr = (body["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if aidStr.isEmpty || aidStr.rangeOfCharacter(from: CharacterSet.decimalDigits.inverted) != nil {
+                    return (400, errJSON("Не указано объявление"))
+                }
+                let enc = aidStr.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? aidStr
+                _ = try await lkPatch(path: "/api/user-announcement/\(enc)/read", lkCookie: lk)
+                return (200, #"{"ok":true}"#)
+            }
+
+            return (404, errJSON("Неизвестный маршрут"))
         }
 
         guard method == "GET" else { return (404, errJSON("Неизвестный маршрут")) }
+
+        if path == "/api/lk/counters" {
+            let raw = parseDict(try await lkRequest(path: "/api/profile/menu_counters", lkCookie: lk))
+            let msgs = (raw["messages_to"] as? [String: Any])?["count"] as? Int ?? 0
+            let anns = (raw["announcements"] as? [String: Any])?["count"] as? Int ?? 0
+            return (200, stringify(["messages": msgs, "announcements": anns, "raw": raw]))
+        }
+
+        if path == "/api/lk/messages" {
+            let page = max(1, Int(queryParam(comps, "page") ?? "1") ?? 1)
+            let profile = parseDict(try await lkRequest(path: "/api/profile/current", lkCookie: lk))
+            let myId: Any = profile["id"] ?? (profile["user"] as? [String: Any])?["id"] ?? NSNull()
+            let raw = try await lkRequest(path: "/api/message/dialogs?current_page=\(page)&page_size=25", lkCookie: lk)
+            let (pag, dialogs) = parsePaginatedPair(raw, fallbackKey: "dialogs")
+            return (200, stringify(["myUserId": myId, "pagination": pag, "dialogs": dialogs]))
+        }
+
+        if path.hasPrefix("/api/lk/messages/dialog/") {
+            let uid = path.replacingOccurrences(of: "/api/lk/messages/dialog/", with: "").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if uid.isEmpty || uid.rangeOfCharacter(from: CharacterSet.decimalDigits.inverted) != nil {
+                return (400, errJSON("Не указан собеседник"))
+            }
+            let page = max(1, Int(queryParam(comps, "page") ?? "1") ?? 1)
+            let contactRaw = (try? await lkRequest(path: "/api/contact-list/contact-info/\(uid)", lkCookie: lk)) ?? "{}"
+            let contact = parseDict(contactRaw)
+            let raw = try await lkRequest(path: "/api/message/with-user/\(uid)?id=\(uid)&current_page=\(page)&page_size=20", lkCookie: lk)
+            let (pag, msgs) = parsePaginatedPair(raw, fallbackKey: "messages")
+            return (200, stringify(["contact": contact, "pagination": pag, "messages": msgs]))
+        }
+
+        if path == "/api/lk/announcements" {
+            let page = max(1, Int(queryParam(comps, "page") ?? "1") ?? 1)
+            let raw = try await lkRequest(path: "/api/user-announcement?current_page=\(page)&page_size=30", lkCookie: lk)
+            let (pag, items) = parsePaginatedPair(raw, fallbackKey: "announcements")
+            var unread = 0
+            for item in items {
+                if let dict = item as? [String: Any], (dict["is_read"] as? Int) == 0 {
+                    unread += 1
+                }
+            }
+            return (200, stringify(["pagination": pag, "announcements": items, "unreadCount": unread]))
+        }
 
         if path == "/api/lk/notifications" {
             let raw = try await lkRequest(path: "/api/profile/notifications", lkCookie: lk)
@@ -729,7 +817,114 @@ actor EtuNativeBackend {
         return res.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "{}" : res.body
     }
 
-    private func lkPatch(path: String, lkCookie: String) async throws -> String {
+    private func buildFreeRooms(dayIdx: Int, weekStr: String) async throws -> String {
+        let cacheKey = "freerooms:\(dayIdx):\(weekStr)"
+        if let entry = publicCache[cacheKey], Date().timeIntervalSince(entry.ts) < publicTTL {
+            return entry.body
+        }
+
+        let dayCodes = ["MON", "TUE", "WED", "THU", "FRI", "SAT"]
+        let dayCode = dayCodes[dayIdx]
+        let audsRaw = try await cachedPublicGet(key: "auditoriums", url: "\(digitalGeneralBase)/dicts/auditoriums")
+        let schedRaw = try await cachedPublicGet(key: "daysched:\(dayCode)", url: "\(mobileBase)/schedule?weekDay=\(dayCode)")
+
+        let auds = parseArray(audsRaw)
+        let daySched = parseDict(schedRaw)
+        let dayKey = String(dayIdx)
+
+        var busyMap: [String: [[String: Any]]] = [:]
+        var seenSlots: [String: Set<String>] = [:]
+
+        for (_, gAny) in daySched {
+            guard let gDict = gAny as? [String: Any],
+                  let days = gDict["days"] as? [String: Any],
+                  let dayObj = days[dayKey] as? [String: Any],
+                  let lessons = dayObj["lessons"] as? [[String: Any]] else { continue }
+            for l in lessons {
+                let lw = (l["week"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !lw.isEmpty && lw != "0" && lw != weekStr { continue }
+                let rm = (l["room"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if rm.isEmpty { continue }
+                let s = (l["start_time"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let e = (l["end_time"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let ss = (l["start_time_seconds"] as? Int) ?? parseHhmmSec(s),
+                      let es = (l["end_time_seconds"] as? Int) ?? parseHhmmSec(e) else { continue }
+                let slotKey = "\(s)|\(e)"
+                if seenSlots[rm]?.contains(slotKey) == true { continue }
+                seenSlots[rm, default: []].insert(slotKey)
+                busyMap[rm, default: []].append([
+                    "s": s,
+                    "e": e,
+                    "ss": ss,
+                    "es": es,
+                    "n": l["name"] as? String ?? "",
+                    "t": l["subjectType"] as? String ?? ""
+                ])
+            }
+        }
+
+        var roomItems: [(building: Int, name: String, dict: [String: Any])] = []
+        for aAny in auds {
+            guard let a = aAny as? [String: Any] else { continue }
+            let types = (a["auditoriumTypes"] as? [Any] ?? []).compactMap { $0 as? String }
+            if types.contains("Fake") { continue }
+            let dispRaw = (a["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let numRaw = (a["number"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let rmDisp = (dispRaw?.isEmpty == false ? dispRaw : numRaw), !rmDisp.isEmpty else { continue }
+            let busyRaw = busyMap[rmDisp] ?? (numRaw != nil ? busyMap[numRaw!] : nil) ?? []
+            let busySorted = busyRaw.sorted { (($0["ss"] as? Int) ?? 0) < (($1["ss"] as? Int) ?? 0) }
+            let bld = a["buildingId"] as? Int ?? 0
+            let item: [String: Any] = [
+                "name": rmDisp,
+                "building": bld,
+                "capacity": a["capacity"] ?? NSNull(),
+                "types": types,
+                "comment": a["comment"] as? String ?? "",
+                "dept": (a["departmentOwner"] as? Bool) ?? false,
+                "repair": (a["repair"] as? Bool) ?? false,
+                "reserve": (a["reserve"] as? Bool) ?? false,
+                "busy": busySorted
+            ]
+            roomItems.append((bld, rmDisp, item))
+        }
+
+        roomItems.sort {
+            if $0.building != $1.building { return $0.building < $1.building }
+            return $0.name < $1.name
+        }
+        let resultStr = stringify([
+            "day": dayIdx,
+            "week": weekStr,
+            "rooms": roomItems.map { $0.dict }
+        ])
+        publicCache[cacheKey] = (Date(), resultStr)
+        return resultStr
+    }
+
+    private func parseHhmmSec(_ raw: String) -> Int? {
+        let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
+        guard parts.count == 2, let h = Int(parts[0]), let m = Int(parts[1]) else { return nil }
+        return h * 3600 + m * 60
+    }
+
+    private func parsePaginatedPair(_ raw: String, fallbackKey: String) -> ([String: Any], [Any]) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("[") {
+            let arr = parseArray(trimmed)
+            let pag = (arr.first as? [String: Any]) ?? [:]
+            let items = arr.count > 1 ? ((arr[1] as? [Any]) ?? []) : []
+            return (pag, items)
+        }
+        if trimmed.hasPrefix("{") {
+            let obj = parseDict(trimmed)
+            let pag = (obj["pagination"] as? [String: Any]) ?? [:]
+            let items = (obj[fallbackKey] as? [Any]) ?? (obj["data"] as? [Any]) ?? []
+            return (pag, items)
+        }
+        return ([:], [])
+    }
+
+    private func lkCsrfHeaders(lkCookie: String) async throws -> [String: String] {
         let preRes = try await performHTTP(
             session: .shared,
             method: "GET",
@@ -756,12 +951,42 @@ actor EtuNativeBackend {
             headers["X-XSRF-TOKEN"] = xsrfRaw.removingPercentEncoding ?? xsrfRaw
         }
         headers["Cookie"] = cookieStr
+        return headers
+    }
 
+    private func lkPatch(path: String, lkCookie: String) async throws -> String {
+        let headers = try await lkCsrfHeaders(lkCookie: lkCookie)
         let res = try await performHTTP(
             session: .shared,
             method: "PATCH",
             urlString: "\(lkBase)\(path)",
             headers: headers
+        )
+        if res.status == 401 || res.status == 403 {
+            throw BackendError.unauthorized("Сессия ЛК ЛЭТИ истекла — перезайдите через ETU ID.")
+        }
+        guard (200..<300).contains(res.status) else {
+            throw BackendError.upstream("LK HTTP \(res.status): \(String(res.body.prefix(200)))")
+        }
+        return res.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "{}" : res.body
+    }
+
+    private func lkPostForm(path: String, lkCookie: String, form: [String: String]) async throws -> String {
+        var headers = try await lkCsrfHeaders(lkCookie: lkCookie)
+        headers["Content-Type"] = "application/x-www-form-urlencoded; charset=utf-8"
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let bodyStr = form.map { k, v in
+            let ek = k.addingPercentEncoding(withAllowedCharacters: allowed) ?? k
+            let ev = v.addingPercentEncoding(withAllowedCharacters: allowed) ?? v
+            return "\(ek)=\(ev)"
+        }.joined(separator: "&")
+        let res = try await performHTTP(
+            session: .shared,
+            method: "POST",
+            urlString: "\(lkBase)\(path)",
+            headers: headers,
+            body: bodyStr
         )
         if res.status == 401 || res.status == 403 {
             throw BackendError.unauthorized("Сессия ЛК ЛЭТИ истекла — перезайдите через ETU ID.")

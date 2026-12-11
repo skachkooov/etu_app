@@ -980,3 +980,131 @@ body.sheet-open .tab-bar {
   border-color: var(--blue);
   color: #ffffff;
 }
+
+.segmented.seg-4 .seg-btn {
+  font-size: 12px;
+  padding: 7px 4px;
+}
+
+/* Free Rooms */
+.room-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.room-card.room-free {
+  border-left: 4px solid var(--green);
+}
+
+.room-card.room-busy {
+  border-left: 4px solid var(--orange);
+}
+
+.room-card.room-closed {
+  border-left: 4px solid var(--red);
+  opacity: 0.78;
+}
+
+.room-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.room-num {
+  font-size: 17px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+/* LK Messenger & Announcements */
+.chat-list {
+  display: flex !important;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 2px;
+}
+
+.chat-row {
+  display: flex;
+  flex-direction: column;
+  max-width: 84%;
+}
+
+.chat-row.me {
+  align-self: flex-end;
+  align-items: flex-end;
+}
+
+.chat-row.them {
+  align-self: flex-start;
+  align-items: flex-start;
+}
+
+.chat-bubble {
+  padding: 9px 12px;
+  border-radius: 16px;
+  font-size: 14px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.chat-row.me .chat-bubble {
+  background: var(--blue);
+  color: #ffffff;
+  border-bottom-right-radius: 5px;
+}
+
+.chat-row.them .chat-bubble {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-bottom-left-radius: 5px;
+}
+
+.chat-time {
+  font-size: 10px;
+  color: var(--text-sec);
+  margin-top: 2px;
+  padding: 0 4px;
+}
+
+.chat-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.chat-composer .textarea {
+  min-height: 40px;
+  max-height: 100px;
+  padding: 9px 12px;
+  font-size: 14px;
+  resize: none;
+  flex: 1;
+}
+
+.attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: rgba(0, 122, 255, 0.12);
+  color: var(--blue);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+  margin-top: 5px;
+  margin-right: 4px;
+}
+
+.chat-row.me .attach-chip {
+  background: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
