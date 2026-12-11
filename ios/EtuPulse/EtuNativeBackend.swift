@@ -1,4 +1,6 @@
 import Foundation
+import UIKit
+import UniformTypeIdentifiers
 import UserNotifications
 import WidgetKit
 
@@ -380,6 +382,22 @@ actor EtuNativeBackend {
 
         guard method == "GET" else { return (404, errJSON("Неизвестный маршрут")) }
 
+        if path == "/api/lk/file" {
+            let rawUrl = queryParam(comps, "url") ?? ""
+            guard let targetUrl = validateLkFileUrl(rawUrl) else {
+                return (400, errJSON("Недопустимая ссылка на файл ЛК"))
+            }
+            let dl = try await lkDownloadData(urlString: targetUrl, lkCookie: lk)
+            let reqName = queryParam(comps, "name") ?? ""
+            let safeName = sanitizeFilename(reqName.isEmpty ? dl.filename : reqName, fallback: "file")
+            let b64 = dl.data.base64EncodedString()
+            return (200, stringify([
+                "name": safeName,
+                "contentType": dl.contentType,
+                "base64": b64
+            ]))
+        }
+
         if path == "/api/lk/counters" {
             let raw = parseDict(try await lkRequest(path: "/api/profile/menu_counters", lkCookie: lk))
             let msgs = (raw["messages_to"] as? [String: Any])?["count"] as? Int ?? 0
@@ -729,6 +747,32 @@ actor EtuNativeBackend {
             )
             if posted { return (200, #"{"ok":true}"#) }
             return (200, stringify(["ok": false, "error": "Не удалось запланировать уведомление"]))
+        }
+
+        if path == "/api/native/download-file" && method == "POST" {
+            guard let lk = lkCookie, !lk.isEmpty else {
+                return (401, errJSON("ЛК ЛЭТИ не подключён. Войдите заново через ETU ID."))
+            }
+            let body = parseDict(bodyStr)
+            let rawUrl = (body["url"] as? String) ?? ""
+            guard let targetUrl = validateLkFileUrl(rawUrl) else {
+                return (400, errJSON("Недопустимая ссылка на файл ЛК"))
+            }
+            do {
+                let dl = try await lkDownloadData(urlString: targetUrl, lkCookie: lk)
+                let reqName = (body["name"] as? String) ?? ""
+                let safeName = sanitizeFilename(reqName.isEmpty ? dl.filename : reqName, fallback: "file")
+                let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent(safeName)
+                try dl.data.write(to: tmpURL, options: .atomic)
+                await MainActor.run {
+                    Self.presentShareSheet(for: tmpURL)
+                }
+                return (200, stringify(["ok": true, "name": safeName]))
+            } catch BackendError.unauthorized(let msg) {
+                return (401, errJSON(msg))
+            } catch {
+                return (502, errJSON(error.localizedDescription))
+            }
         }
 
         return (404, errJSON("Неизвестный маршрут"))
@@ -1510,6 +1554,199 @@ actor EtuNativeBackend {
         if let msg = obj["message"] as? String, !msg.isEmpty { return msg }
         if let err = obj["error"] as? String, !err.isEmpty { return err }
         return "Неверный логин или пароль ETU ID."
+    }
+
+    // MARK: - LK Authenticated File Downloads
+
+    private struct DownloadedData {
+        let data: Data
+        let contentType: String
+        let filename: String
+    }
+
+    private func validateLkFileUrl(_ raw: String) -> String? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty,
+              s.rangeOfCharacter(from: CharacterSet.controlCharacters) == nil else {
+            return nil
+        }
+        let candidate: String
+        if s.hasPrefix("/") {
+            if s.hasPrefix("//") { return nil }
+            candidate = "\(lkBase)\(s)"
+        } else {
+            candidate = s
+        }
+        guard var comps = URLComponents(string: candidate),
+              comps.scheme?.lowercased() == "https",
+              comps.host?.lowercased() == "lk.etu.ru",
+              comps.user == nil,
+              comps.password == nil,
+              comps.port == nil || comps.port == 443 else {
+            return nil
+        }
+        comps.fragment = nil
+        if comps.path.isEmpty { comps.path = "/" }
+        return comps.url?.absoluteString
+    }
+
+    private func sanitizeFilename(_ name: String, fallback: String = "file") -> String {
+        let base = (name as NSString).lastPathComponent
+        let invalid = CharacterSet(charactersIn: "\\/:*?\"<>|\r\n\t")
+        let cleaned = base.components(separatedBy: invalid).joined(separator: "_")
+            .trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+        return cleaned.isEmpty ? fallback : cleaned
+    }
+
+    private func parseCdFilename(_ headerVal: String?) -> String? {
+        guard let h = headerVal, !h.isEmpty else { return nil }
+        if let r = h.range(of: #"filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;\s]+)"#, options: .regularExpression) {
+            let sub = String(h[r])
+            if let eq = sub.range(of: "''") {
+                let raw = String(sub[eq.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                return raw.removingPercentEncoding ?? raw
+            }
+        }
+        if let r = h.range(of: #"filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)"#, options: .regularExpression) {
+            let sub = String(h[r])
+            if let eq = sub.firstIndex(of: "=") {
+                return String(sub[sub.index(after: eq)...]).trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+            }
+        }
+        return nil
+    }
+
+    private func tryRefreshLkSession(_ lkSess: String) async -> (Bool, String) {
+        guard let url = URL(string: "\(lkBase)/api/profile/current") else { return (false, lkSess) }
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.httpMethod = "GET"
+        req.httpShouldHandleCookies = false
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
+        req.setValue("lk_etu_ru_session=\(lkSess)", forHTTPHeaderField: "Cookie")
+        guard let (_, response) = try? await manualSession.data(for: req),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else {
+            return (false, lkSess)
+        }
+        var strHeaders: [String: String] = [:]
+        for (k, v) in http.allHeaderFields { strHeaders["\(k)"] = "\(v)" }
+        let cookies = HTTPCookie.cookies(withResponseHeaderFields: strHeaders, for: url)
+        if let nc = cookieValue(from: cookies, name: "lk_etu_ru_session"), !nc.isEmpty {
+            lkCookie = nc
+            return (true, nc)
+        }
+        return (true, lkSess)
+    }
+
+    private func lkDownloadData(urlString: String, lkCookie startCookie: String, maxBytes: Int = 12 * 1024 * 1024) async throws -> DownloadedData {
+        func runOnce(sess: String) async throws -> DownloadedData? {
+            var curURL = urlString
+            var currentSess = sess
+            for _ in 0..<6 {
+                guard let url = URL(string: curURL) else {
+                    throw BackendError.badRequest("Некорректный URL файла")
+                }
+                let isLk = url.scheme?.lowercased() == "https" && url.host?.lowercased() == "lk.etu.ru"
+                var req = URLRequest(url: url, timeoutInterval: 30)
+                req.httpMethod = "GET"
+                req.httpShouldHandleCookies = false
+                req.setValue("*/*", forHTTPHeaderField: "Accept")
+                if isLk {
+                    req.setValue("lk_etu_ru_session=\(currentSess)", forHTTPHeaderField: "Cookie")
+                    req.setValue("\(lkBase)/student", forHTTPHeaderField: "Referer")
+                }
+                let (data, response) = try await noRedirectSession.data(for: req)
+                let http = response as? HTTPURLResponse
+                let status = http?.statusCode ?? 0
+                var strHeaders: [String: String] = [:]
+                if let http {
+                    for (k, v) in http.allHeaderFields { strHeaders["\(k)"] = "\(v)" }
+                }
+                if isLk {
+                    let cookies = HTTPCookie.cookies(withResponseHeaderFields: strHeaders, for: url)
+                    if let nc = cookieValue(from: cookies, name: "lk_etu_ru_session"), !nc.isEmpty {
+                        currentSess = nc
+                        self.lkCookie = nc
+                    }
+                }
+                if (300..<400).contains(status), let loc = http?.value(forHTTPHeaderField: "Location"),
+                   let nextURL = URL(string: loc, relativeTo: url)?.absoluteURL {
+                    let nhost = nextURL.host?.lowercased() ?? ""
+                    let npath = nextURL.path
+                    if nhost == "id.etu.ru" || npath.contains("/etuid/auth") || npath.trimmingCharacters(in: CharacterSet(charactersIn: "/")) == "login" {
+                        return nil
+                    }
+                    guard nextURL.scheme?.lowercased() == "https", nextURL.user == nil, nextURL.password == nil else {
+                        throw BackendError.upstream("Небезопасное перенаправление при загрузке файла.")
+                    }
+                    curURL = nextURL.absoluteString
+                    continue
+                }
+                if status == 401 || status == 403 || status == 419 {
+                    return nil
+                }
+                guard (200..<300).contains(status) else {
+                    throw BackendError.upstream("LK File HTTP \(status)")
+                }
+                if data.count > maxBytes {
+                    throw BackendError.upstream("Файл слишком большой для предпросмотра/загрузки.")
+                }
+                var ctype = (http?.value(forHTTPHeaderField: "Content-Type") ?? "")
+                    .split(separator: ";", maxSplits: 1)
+                    .first
+                    .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? "application/octet-stream"
+                if ctype.isEmpty { ctype = "application/octet-stream" }
+                if ctype.lowercased().contains("text/html") && isLk {
+                    let head = String(data: data.prefix(512), encoding: .utf8)?.lowercased() ?? ""
+                    if head.contains("id.etu.ru") || head.contains("/etuid/auth") {
+                        return nil
+                    }
+                }
+                let cdName = parseCdFilename(http?.value(forHTTPHeaderField: "Content-Disposition"))
+                let urlName = url.lastPathComponent.removingPercentEncoding ?? url.lastPathComponent
+                let fname = sanitizeFilename(cdName ?? urlName, fallback: "file")
+                if ctype == "application/octet-stream" {
+                    let ext = (fname as NSString).pathExtension.lowercased()
+                    if !ext.isEmpty, let mime = UTType(filenameExtension: ext)?.preferredMIMEType {
+                        ctype = mime
+                    }
+                }
+                return DownloadedData(data: data, contentType: ctype, filename: fname)
+            }
+            throw BackendError.upstream("Слишком много перенаправлений при загрузке файла.")
+        }
+
+        if let first = try await runOnce(sess: startCookie) {
+            return first
+        }
+        let (ok, renewed) = await tryRefreshLkSession(startCookie)
+        guard ok, let second = try await runOnce(sess: renewed) else {
+            throw BackendError.unauthorized("Сессия ЛК ЛЭТИ истекла — перезайдите через ETU ID.")
+        }
+        return second
+    }
+
+    @MainActor
+    private static func presentShareSheet(for url: URL) {
+        let vc = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+              let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController ?? scene.windows.first?.rootViewController else {
+            return
+        }
+        var top = root
+        while let presented = top.presentedViewController {
+            top = presented
+        }
+        if let pop = vc.popoverPresentationController {
+            pop.sourceView = top.view
+            pop.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 0, height: 0)
+            pop.permittedArrowDirections = []
+        }
+        top.present(vc, animated: true)
     }
 
     private func errJSON(_ msg: String) -> String {

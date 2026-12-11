@@ -951,6 +951,11 @@ function closeSheet() {
 }
 
 window.__etuHandleBack = function () {
+  const lb = document.getElementById("img-lightbox");
+  if (lb && !lb.classList.contains("hidden")) {
+    closeImageLightbox();
+    return true;
+  }
   const backdrop = document.getElementById("sheet-backdrop");
   if (backdrop && !backdrop.classList.contains("hidden")) {
     closeSheet();
@@ -1239,6 +1244,9 @@ async function openTransferLeaderSheet() {
     await loadLeaderExtras();
   }
   const today = ymdLocal(new Date());
+  let selectedStudentId = "";
+  let pickerOpen = false;
+  let pickerQuery = "";
   openSheet("Передача прав старосты", (body) => {
     const active = state.leaderTransfers[0];
     body.innerHTML = `
@@ -1255,12 +1263,16 @@ async function openTransferLeaderSheet() {
       }
       <form id="tl-form" class="form-stack">
         <label class="small muted">Одногруппник</label>
-        <select class="select" id="tl-student" required>
-          <option value="">Выберите студента</option>
-          ${state.myGroupStudents
-            .map((u) => `<option value="${u.id}">${esc(fullName(u))}</option>`)
-            .join("")}
-        </select>
+        <div class="custom-picker" id="tl-picker">
+          <button class="picker-trigger" id="tl-picker-btn" type="button">
+            <span id="tl-picker-label" class="muted">Выберите студента</span>
+            <span>▾</span>
+          </button>
+          <div class="picker-menu hidden" id="tl-picker-menu">
+            <input class="input" id="tl-picker-search" type="search" placeholder="Поиск по ФИО..." style="padding:8px 10px;font-size:13px;" />
+            <div class="picker-list" id="tl-picker-list"></div>
+          </div>
+        </div>
         <label class="small muted">С даты</label>
         <input class="input" id="tl-start" type="date" value="${today}" required />
         <label class="small muted">По дату</label>
@@ -1268,6 +1280,51 @@ async function openTransferLeaderSheet() {
         <button class="btn btn-indigo btn-full" id="tl-submit" type="submit">Передать права</button>
       </form>
     `;
+    const pickerBtn = document.getElementById("tl-picker-btn");
+    const pickerLbl = document.getElementById("tl-picker-label");
+    const pickerMenu = document.getElementById("tl-picker-menu");
+    const pickerSearch = document.getElementById("tl-picker-search");
+    const pickerList = document.getElementById("tl-picker-list");
+
+    function renderStudentOptions() {
+      const q = pickerQuery.trim().toLowerCase();
+      const filtered = state.myGroupStudents.filter((u) => !q || fullName(u).toLowerCase().includes(q));
+      pickerList.innerHTML = !filtered.length
+        ? `<div class="small muted center" style="padding:8px;">Никого не найдено</div>`
+        : filtered
+            .map(
+              (u) => `
+          <button class="picker-opt ${String(u.id) === selectedStudentId ? "active" : ""}" data-uid="${u.id}" type="button">
+            <span>${esc(fullName(u))}</span>
+            ${String(u.id) === selectedStudentId ? `<span>✓</span>` : ""}
+          </button>
+        `
+            )
+            .join("");
+      pickerList.querySelectorAll("[data-uid]").forEach((opt) => {
+        opt.onclick = () => {
+          selectedStudentId = String(opt.dataset.uid);
+          const stu = state.myGroupStudents.find((x) => String(x.id) === selectedStudentId);
+          pickerLbl.textContent = stu ? fullName(stu) : "Выберите студента";
+          pickerLbl.classList.toggle("muted", !stu);
+          pickerOpen = false;
+          pickerMenu.classList.add("hidden");
+          renderStudentOptions();
+        };
+      });
+    }
+
+    pickerBtn.onclick = () => {
+      pickerOpen = !pickerOpen;
+      pickerMenu.classList.toggle("hidden", !pickerOpen);
+      if (pickerOpen) pickerSearch.focus();
+    };
+    pickerSearch.oninput = (e) => {
+      pickerQuery = e.target.value;
+      renderStudentOptions();
+    };
+    renderStudentOptions();
+
     const revokeBtn = document.getElementById("tl-revoke");
     if (revokeBtn) {
       revokeBtn.onclick = async () => {
@@ -1286,7 +1343,11 @@ async function openTransferLeaderSheet() {
     }
     document.getElementById("tl-form").onsubmit = async (e) => {
       e.preventDefault();
-      const userId = Number(document.getElementById("tl-student").value);
+      if (!selectedStudentId) {
+        toast("Выберите студента из списка", "error");
+        return;
+      }
+      const userId = Number(selectedStudentId);
       const startDate = document.getElementById("tl-start").value;
       const endDate = document.getElementById("tl-end").value;
       const btn = document.getElementById("tl-submit");
@@ -1571,6 +1632,12 @@ function weekShortLabel(wm) {
   return state.scheduleShowAllWeeks ? "Обе недели" : `Неделя ${wm.weekNumber} (${wm.parity}-я)`;
 }
 
+const REFRESH_SVG = `<svg class="refresh-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`;
+
+function refreshBtnHtml(id, isLoading = false, label = "Обновить") {
+  return `<button class="btn btn-soft btn-sm btn-refresh ${isLoading ? "is-loading" : ""}" id="${id}" type="button">${REFRESH_SVG}<span>${esc(label)}</span></button>`;
+}
+
 function render() {
   document.querySelectorAll(".tab-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === state.tab);
@@ -1600,10 +1667,10 @@ function render() {
   const main = document.getElementById("main-content");
 
   if (state.tab === "today") {
-    titleEl.textContent = "ЛЭТИ Пульс";
+    titleEl.innerHTML = 'ЛЭТИ <span class="brand-pulse">Пульс</span>';
     subEl.textContent = state.user ? `${shortName(state.user)} • гр. ${state.groupNumber}` : `Гр. ${state.groupNumber} • гость`;
     actionsEl.innerHTML = state.user
-      ? `<button class="btn btn-soft btn-sm" id="hdr-refresh">Обновить</button>`
+      ? refreshBtnHtml("hdr-refresh", state.loading.attendance)
       : `<button class="btn btn-primary btn-sm" id="hdr-login">Войти</button>`;
     if (document.getElementById("hdr-refresh")) document.getElementById("hdr-refresh").onclick = () => loadAttendance();
     if (document.getElementById("hdr-login")) document.getElementById("hdr-login").onclick = () => openLoginSheet();
@@ -1619,7 +1686,7 @@ function render() {
       document.getElementById("hdr-teach").onclick = () => openTeacherPickerSheet();
     } else if (state.scheduleMode === "rooms") {
       subEl.textContent = `Неделя ${wm.weekNumber} (${wm.parity}-я) • свободные аудитории`;
-      actionsEl.innerHTML = `<button class="btn btn-soft btn-sm" id="hdr-rooms-ref">Обновить</button>`;
+      actionsEl.innerHTML = refreshBtnHtml("hdr-rooms-ref", state.loading.rooms);
       document.getElementById("hdr-rooms-ref").onclick = () =>
         loadFreeRooms(state.scheduleDay, wm.parity, true);
     } else {
@@ -1631,9 +1698,7 @@ function render() {
   } else if (state.tab === "stats") {
     titleEl.textContent = "Статистика";
     subEl.textContent = state.user ? "Посещаемость за семестр" : "Требуется вход";
-    actionsEl.innerHTML = state.user
-      ? `<button class="btn btn-soft btn-sm" id="hdr-stats-ref">Обновить</button>`
-      : "";
+    actionsEl.innerHTML = state.user ? refreshBtnHtml("hdr-stats-ref", state.loading.stats) : "";
     if (document.getElementById("hdr-stats-ref")) document.getElementById("hdr-stats-ref").onclick = () => loadStats();
     renderStats(main);
   } else {
@@ -3262,9 +3327,158 @@ function formatNotificationText(html) {
 function safeLkUrl(raw) {
   const s = String(raw || "").trim();
   if (!s) return null;
-  if (/^https?:\/\//i.test(s)) return s;
-  if (s.startsWith("/")) return `https://lk.etu.ru${s}`;
+  if (/^https?:\/\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      if (u.protocol === "https:" && u.hostname.toLowerCase() === "lk.etu.ru") return u.toString();
+    } catch {}
+    return null;
+  }
+  if (s.startsWith("/") && !s.startsWith("//")) return `https://lk.etu.ru${s}`;
   return null;
+}
+
+const __lkImageCache = new Map();
+let __lightboxMeta = { url: "", name: "" };
+
+function isImageAttachment(file) {
+  const name = String(file?.name || file?.url || "").toLowerCase();
+  const mime = String(file?.mime || file?.contentType || "").toLowerCase();
+  if (mime.startsWith("image/")) return true;
+  return /\.(?:jpe?g|png|gif|webp|bmp|heic)(?:[?#].*)?$/.test(name);
+}
+
+function lkFileProxyUrl(url, name, download = false) {
+  const params = new URLSearchParams({ url: String(url), name: String(name || "file") });
+  if (download) params.set("download", "1");
+  return `/api/lk/file?${params.toString()}`;
+}
+
+function renderAttachmentsHtml(files) {
+  if (!Array.isArray(files) || !files.length) return "";
+  return files
+    .map((f) => {
+      const href = safeLkUrl(f?.url);
+      if (!href) return "";
+      const fname = f?.name || "Файл";
+      if (isImageAttachment(f)) {
+        return `
+          <div class="chat-img-wrap" data-lk-img="${esc(href)}" data-lk-name="${esc(fname)}">
+            <div class="chat-img-loading">Загрузка фото…</div>
+          </div>
+        `;
+      }
+      return `<button class="attach-chip" type="button" data-lk-dl="${esc(href)}" data-lk-name="${esc(fname)}">📎 ${esc(fname)}</button>`;
+    })
+    .join("");
+}
+
+function loadLkImageInto(wrapEl, url, name) {
+  const renderImg = (src) => {
+    wrapEl.innerHTML = `<img class="chat-img" src="${src}" alt="${esc(name)}" />`;
+    wrapEl.onclick = () => openImageLightbox(url, name, src);
+  };
+  if (!isNativeApp()) {
+    const src = lkFileProxyUrl(url, name, false);
+    const img = new Image();
+    img.className = "chat-img";
+    img.alt = name || "";
+    img.onload = () => {
+      wrapEl.innerHTML = "";
+      wrapEl.appendChild(img);
+      wrapEl.onclick = () => openImageLightbox(url, name, src);
+    };
+    img.onerror = () => {
+      wrapEl.outerHTML = `<button class="attach-chip" type="button" data-lk-dl="${esc(url)}" data-lk-name="${esc(name)}">📎 ${esc(name)}</button>`;
+    };
+    img.src = src;
+    return;
+  }
+  const cached = __lkImageCache.get(url);
+  if (cached) {
+    renderImg(cached);
+    return;
+  }
+  apiFetch(lkFileProxyUrl(url, name, false))
+    .then((res) => {
+      if (res?.base64) {
+        const mime = res.contentType || "image/jpeg";
+        const dataUrl = `data:${mime};base64,${res.base64}`;
+        __lkImageCache.set(url, dataUrl);
+        renderImg(dataUrl);
+      } else {
+        throw new Error("Пустой ответ");
+      }
+    })
+    .catch(() => {
+      wrapEl.innerHTML = `<div class="chat-img-loading">Не удалось загрузить фото</div>`;
+      wrapEl.onclick = () => downloadLkAttachment(url, name, "open", null);
+    });
+}
+
+async function downloadLkAttachment(url, name, mode = "open", btnEl = null) {
+  if (btnEl) btnEl.disabled = true;
+  try {
+    if (isNativeApp()) {
+      const res = await apiFetch("/api/native/download-file", {
+        method: "POST",
+        body: JSON.stringify({ url, name: name || "file", mode }),
+      });
+      if (res?.saved && !res?.opened) {
+        toast(`Сохранено: ${res.name || name}`, "success");
+      } else if (state.native?.platform !== "ios" && res?.name && mode === "save") {
+        toast(`Сохранено в Загрузки: ${res.name}`, "success");
+      }
+      return;
+    }
+    const resp = await fetch(lkFileProxyUrl(url, name, true), { credentials: "same-origin" });
+    if (!resp.ok) {
+      const errObj = await resp.json().catch(() => ({}));
+      throw new Error(errObj.error || `Ошибка ${resp.status}`);
+    }
+    const blob = await resp.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = name || "file";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 4000);
+  } catch (e) {
+    toast(e.message || "Не удалось скачать файл", "error");
+  } finally {
+    if (btnEl) btnEl.disabled = false;
+  }
+}
+
+function openImageLightbox(url, name, src) {
+  const lb = document.getElementById("img-lightbox");
+  const img = document.getElementById("lb-img");
+  const title = document.getElementById("lb-name");
+  if (!lb || !img) return;
+  __lightboxMeta = { url, name: name || "photo.jpg" };
+  img.src = src;
+  if (title) title.textContent = name || "Фотография";
+  lb.classList.remove("hidden");
+}
+
+function closeImageLightbox() {
+  const lb = document.getElementById("img-lightbox");
+  const img = document.getElementById("lb-img");
+  if (lb) lb.classList.add("hidden");
+  if (img) img.removeAttribute("src");
+  __lightboxMeta = { url: "", name: "" };
+}
+
+function bindAttachmentHandlers(container) {
+  if (!container) return;
+  container.querySelectorAll("[data-lk-img]").forEach((el) => {
+    loadLkImageInto(el, el.dataset.lkImg, el.dataset.lkName || "photo.jpg");
+  });
+  container.querySelectorAll("[data-lk-dl]").forEach((btn) => {
+    btn.onclick = () => downloadLkAttachment(btn.dataset.lkDl, btn.dataset.lkName || "file", "open", btn);
+  });
 }
 
 async function openNotificationsSheet() {
@@ -3564,20 +3778,15 @@ async function openDialogSheet(userId, titleFallback = "Диалог") {
                 <div class="chat-row ${isMe ? "me" : "them"}">
                   <div class="chat-bubble">
                     ${text ? `<div class="chat-text">${esc(text)}</div>` : ""}
-                    ${files
-                      .map((f) => {
-                        const href = safeLkUrl(f.url);
-                        return href
-                          ? `<a class="attach-chip" href="${esc(href)}" target="_blank" rel="noopener">📎 ${esc(f.name || "Файл")}</a>`
-                          : "";
-                      })
-                      .join("")}
+                    ${renderAttachmentsHtml(files)}
                   </div>
                   <div class="chat-time">${esc(formatDateTime(m.date))}</div>
                 </div>
               `;
             })
             .join(""));
+
+    bindAttachmentHandlers(box);
 
     if (keepScroll) {
       box.scrollTop = box.scrollHeight - prevHeight;
@@ -3702,16 +3911,7 @@ async function openAnnouncementsSheet(forceRefresh = false) {
                         <div class="small" style="white-space:pre-wrap;line-height:1.45;">${esc(formatNotificationText(a.content || ""))}</div>
                         ${
                           files.length
-                            ? `<div style="margin-top:8px;">
-                                ${files
-                                  .map((f) => {
-                                    const href = safeLkUrl(f.url);
-                                    return href
-                                      ? `<a class="attach-chip" href="${esc(href)}" target="_blank" rel="noopener">📎 ${esc(f.name || "Файл")}</a>`
-                                      : "";
-                                  })
-                                  .join("")}
-                              </div>`
+                            ? `<div style="margin-top:8px;">${renderAttachmentsHtml(files)}</div>`
                             : ""
                         }
                         ${
@@ -3756,6 +3956,8 @@ async function openAnnouncementsSheet(forceRefresh = false) {
     listEl.querySelectorAll(".ann-reply").forEach((btn) => {
       btn.onclick = () => openDialogSheet(btn.dataset.uid, btn.dataset.name);
     });
+
+    bindAttachmentHandlers(listEl);
 
     const moreBtn = document.getElementById("ann-more");
     if (moreBtn) {
@@ -3961,15 +4163,16 @@ function nativeSettingsHtml() {
       </label>
       ${
         ns.lessonReminders
-          ? `<div class="list-item">
+          ? `<div class="list-item" style="flex-direction:column;align-items:stretch;gap:8px;">
               <span>Напомнить заранее</span>
-              <select class="select" id="ns-lead" style="width:auto;padding:6px 10px;font-size:13px;">
+              <div class="seg-compact" id="ns-lead-seg">
                 ${leads
                   .map(
-                    (m) => `<option value="${m}" ${Number(ns.leadMinutes) === m ? "selected" : ""}>за ${m} мин</option>`
+                    (m) =>
+                      `<button class="seg-btn ${Number(ns.leadMinutes) === m ? "active" : ""}" data-lead="${m}" type="button">${m} мин</button>`
                   )
                   .join("")}
-              </select>
+              </div>
             </div>`
           : ""
       }
@@ -4206,13 +4409,20 @@ function renderProfile(main) {
         <span>Группа по умолчанию</span>
         <span class="muted">${esc(state.groupNumber)} ▾</span>
       </div>
-      <div class="list-item">
+      <div class="list-item" style="flex-direction:column;align-items:stretch;gap:8px;">
         <span>Тема оформления</span>
-        <select class="select" id="pr-theme" style="width:auto;padding:6px 10px;font-size:13px;">
-          <option value="auto" ${state.theme === "auto" ? "selected" : ""}>Системная</option>
-          <option value="light" ${state.theme === "light" ? "selected" : ""}>Светлая</option>
-          <option value="dark" ${state.theme === "dark" ? "selected" : ""}>Тёмная</option>
-        </select>
+        <div class="segmented" id="pr-theme-seg">
+          ${[
+            ["auto", "Системная"],
+            ["light", "Светлая"],
+            ["dark", "Тёмная"],
+          ]
+            .map(
+              ([k, lbl]) =>
+                `<button class="seg-btn ${state.theme === k ? "active" : ""}" data-theme-val="${k}" type="button">${lbl}</button>`
+            )
+            .join("")}
+        </div>
       </div>
       <div class="list-item" id="pr-clear-cache" style="cursor:pointer;">
         <span style="color:var(--red);">Очистить кэш расписания</span>
@@ -4221,10 +4431,8 @@ function renderProfile(main) {
     <div class="section-label">Порталы ЛЭТИ</div>
     <div class="card" style="padding:4px 14px;">
       ${
-        state.user && state.lkConnected
-          ? state.lkMaxLink?.url
-            ? `<a class="list-item" href="${esc(state.lkMaxLink.url)}" target="_blank" rel="noopener" style="text-decoration:none;color:var(--blue);">Чат группы${state.lkMaxLink.groupName ? ` ${esc(state.lkMaxLink.groupName)}` : ""} в MAX ↗</a>`
-            : `<div class="list-item" id="pr-max" style="cursor:pointer;color:var(--blue);"><span>Чат группы в MAX</span><span>↗</span></div>`
+        state.user && state.lkConnected && state.lkMaxLink?.url
+          ? `<a class="list-item" href="${esc(state.lkMaxLink.url)}" target="_blank" rel="noopener" style="text-decoration:none;color:var(--blue);">Чат группы${state.lkMaxLink.groupName ? ` ${esc(state.lkMaxLink.groupName)}` : ""} в MAX ↗</a>`
           : ""
       }
       <a class="list-item" href="https://lk.etu.ru/student" target="_blank" rel="noopener" style="text-decoration:none;color:var(--blue);">Личный кабинет (lk.etu.ru) ↗</a>
@@ -4242,28 +4450,6 @@ function renderProfile(main) {
   if (document.getElementById("lk-tile-notif")) document.getElementById("lk-tile-notif").onclick = () => openNotificationsSheet();
   if (document.getElementById("lk-tile-med")) document.getElementById("lk-tile-med").onclick = () => openMedicalSheet();
   if (document.getElementById("lk-tile-sch")) document.getElementById("lk-tile-sch").onclick = () => openScholarshipsSheet();
-  if (document.getElementById("pr-max")) {
-    document.getElementById("pr-max").onclick = async () => {
-      try {
-        const res = await apiFetch("/api/lk/max-link");
-        state.lkMaxLink = res;
-        if (res?.url) {
-          const a = document.createElement("a");
-          a.href = res.url;
-          a.target = "_blank";
-          a.rel = "noopener";
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          render();
-        } else {
-          toast("Ссылка на чат группы в MAX не найдена в ЛК");
-        }
-      } catch (err) {
-        toast(err.message || "Не удалось получить ссылку MAX", "error");
-      }
-    };
-  }
   async function saveNativePref(patch) {
     const cur = state.nativeSettings || { lessonReminders: false, leadMinutes: 10, lkAlerts: false };
     const next = { ...cur, ...patch };
@@ -4286,9 +4472,9 @@ function renderProfile(main) {
   if (document.getElementById("ns-reminders")) {
     document.getElementById("ns-reminders").onchange = (e) => saveNativePref({ lessonReminders: e.target.checked });
   }
-  if (document.getElementById("ns-lead")) {
-    document.getElementById("ns-lead").onchange = (e) => saveNativePref({ leadMinutes: Number(e.target.value) });
-  }
+  document.querySelectorAll("#ns-lead-seg [data-lead]").forEach((btn) => {
+    btn.onclick = () => saveNativePref({ leadMinutes: Number(btn.dataset.lead) });
+  });
   if (document.getElementById("ns-lk-alerts")) {
     document.getElementById("ns-lk-alerts").onchange = (e) => saveNativePref({ lkAlerts: e.target.checked });
   }
@@ -4315,7 +4501,12 @@ function renderProfile(main) {
     };
   }
   document.getElementById("pr-grp").onclick = () => openGroupPickerSheet();
-  document.getElementById("pr-theme").onchange = (e) => applyTheme(e.target.value);
+  document.querySelectorAll("#pr-theme-seg [data-theme-val]").forEach((btn) => {
+    btn.onclick = () => {
+      applyTheme(btn.dataset.themeVal);
+      render();
+    };
+  });
   document.getElementById("pr-clear-cache").onclick = () => {
     Object.keys(localStorage)
       .filter((k) => k.startsWith(LS_CACHE))
@@ -4445,6 +4636,21 @@ document.getElementById("sheet-cancel").onclick = () => closeSheet();
 document.getElementById("sheet-backdrop").onclick = (e) => {
   if (e.target.id === "sheet-backdrop") closeSheet();
 };
+if (document.getElementById("lb-close")) {
+  document.getElementById("lb-close").onclick = () => closeImageLightbox();
+}
+if (document.getElementById("lb-stage")) {
+  document.getElementById("lb-stage").onclick = (e) => {
+    if (e.target.id === "lb-stage") closeImageLightbox();
+  };
+}
+if (document.getElementById("lb-save")) {
+  document.getElementById("lb-save").onclick = () => {
+    if (__lightboxMeta.url) {
+      downloadLkAttachment(__lightboxMeta.url, __lightboxMeta.name, "save", document.getElementById("lb-save"));
+    }
+  };
+}
 initSheetGestures();
 
 bootstrap();

@@ -1,10 +1,20 @@
 package ru.etupulse.app
 
+import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.util.Base64
+import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStreamReader
 import java.net.CookieManager
 import java.net.CookiePolicy
@@ -350,6 +360,21 @@ class EtuBackend(
         }
 
         if (method != "GET") return 404 to errJson("Неизвестный маршрут")
+
+        if (path == "/api/lk/file") {
+            val rawUrl = uri.getQueryParameter("url").orEmpty()
+            val targetUrl = validateLkFileUrl(rawUrl)
+                ?: return 400 to errJson("Недопустимая ссылка на файл ЛК")
+            val dl = lkDownloadBytes(targetUrl, lk)
+            val reqName = uri.getQueryParameter("name").orEmpty()
+            val safeName = sanitizeFilename(reqName.ifBlank { dl.filename }, "file")
+            val b64 = Base64.encodeToString(dl.bytes, Base64.NO_WRAP)
+            return 200 to JSONObject().apply {
+                put("name", safeName)
+                put("contentType", dl.contentType)
+                put("base64", b64)
+            }.toString()
+        }
 
         if (path == "/api/lk/counters") {
             val rawObj = JSONObject(lkRequest("/api/profile/menu_counters", lk))
@@ -1338,6 +1363,77 @@ class EtuBackend(
             return 200 to if (posted) """{"ok":true}""" else errJson("Не удалось показать уведомление")
         }
 
+        if (path == "/api/native/download-file" && method == "POST") {
+            val lk = lkCookie ?: return 401 to errJson("ЛК ЛЭТИ не подключён. Войдите заново через ETU ID.")
+            val body = parseJsonObjectSafe(bodyStr)
+            val rawUrl = body.optString("url", "")
+            val targetUrl = validateLkFileUrl(rawUrl)
+                ?: return 400 to errJson("Недопустимая ссылка на файл ЛК")
+            val mode = body.optString("mode", "open").ifBlank { "open" }
+            val dl = lkDownloadBytes(targetUrl, lk)
+            val reqName = body.optString("name", "")
+            val safeName = sanitizeFilename(reqName.ifBlank { dl.filename }, "file")
+
+            var savedDownloads = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                    put(MediaStore.Downloads.MIME_TYPE, dl.contentType)
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    runCatching {
+                        resolver.openOutputStream(uri)?.use { it.write(dl.bytes) }
+                        values.clear()
+                        values.put(MediaStore.Downloads.IS_PENDING, 0)
+                        resolver.update(uri, values, null, null)
+                        savedDownloads = true
+                    }.onFailure {
+                        runCatching { resolver.delete(uri, null, null) }
+                    }
+                }
+            }
+
+            var opened = false
+            if (mode != "save") {
+                val shareDir = File(context.cacheDir, "shared_files").apply { mkdirs() }
+                val outFile = File(shareDir, safeName)
+                outFile.writeBytes(dl.bytes)
+                val fileUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+                val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(fileUri, dl.contentType)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                opened = runCatching {
+                    context.startActivity(viewIntent)
+                    true
+                }.getOrElse {
+                    runCatching {
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = dl.contentType
+                            putExtra(Intent.EXTRA_STREAM, fileUri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        val chooser = Intent.createChooser(sendIntent, safeName).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(chooser)
+                        true
+                    }.getOrDefault(false)
+                }
+            }
+
+            return 200 to JSONObject().apply {
+                put("ok", true)
+                put("saved", savedDownloads)
+                put("opened", opened)
+                put("name", safeName)
+            }.toString()
+        }
+
         return 404 to errJson("Неизвестный маршрут")
     }
 
@@ -1430,6 +1526,172 @@ class EtuBackend(
             }
             findIn(parsed)
         }.getOrNull()
+    }
+
+    private data class DownloadedFile(
+        val bytes: ByteArray,
+        val contentType: String,
+        val filename: String
+    )
+
+    private fun validateLkFileUrl(raw: String): String? {
+        val s = raw.trim()
+        if (s.isEmpty() || s.any { it == '\r' || it == '\n' || it == '\u0000' }) return null
+        val candidate = if (s.startsWith("/")) {
+            if (s.startsWith("//")) return null
+            "$LK_BASE$s"
+        } else {
+            s
+        }
+        return runCatching {
+            val u = URI(candidate)
+            val scheme = u.scheme?.lowercase() ?: return@runCatching null
+            val host = u.host?.lowercase() ?: return@runCatching null
+            if (scheme != "https" || host != "lk.etu.ru") return@runCatching null
+            if (u.port != -1 && u.port != 443) return@runCatching null
+            if (!u.userInfo.isNullOrEmpty()) return@runCatching null
+            URI("https", null, "lk.etu.ru", -1, u.path ?: "/", u.query, null).toString()
+        }.getOrNull()
+    }
+
+    private fun sanitizeFilename(name: String, fallback: String = "file"): String {
+        val base = name.substringAfterLast('/').substringAfterLast('\\')
+        val cleaned = base.replace(Regex("""[\\/:*?"<>|\r\n\t]+"""), "_").trim(' ', '.')
+        return cleaned.ifEmpty { fallback }
+    }
+
+    private fun parseCdFilename(headerVal: String?): String? {
+        if (headerVal.isNullOrBlank()) return null
+        Regex("""filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;\s]+)""").find(headerVal)?.let { m ->
+            val raw = m.groupValues[1].trim('"', '\'')
+            return runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+        }
+        Regex("""filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)""").find(headerVal)?.let { m ->
+            return (m.groupValues[1].ifEmpty { m.groupValues[2] }).trim()
+        }
+        return null
+    }
+
+    private fun tryRefreshLkSession(lkSess: String): Pair<Boolean, String> {
+        return runCatching {
+            val res = httpCall(
+                method = "GET",
+                url = "$LK_BASE/api/profile/current",
+                headers = mapOf(
+                    "Accept" to "application/json",
+                    "X-Requested-With" to "XMLHttpRequest",
+                    "Cookie" to "lk_etu_ru_session=$lkSess"
+                )
+            )
+            if (res.code in 200..299) {
+                val nc = extractCookie(res.setCookies, "lk_etu_ru_session")
+                if (!nc.isNullOrBlank()) lkCookie = nc
+                true to (nc?.ifBlank { null } ?: lkSess)
+            } else {
+                false to lkSess
+            }
+        }.getOrDefault(false to lkSess)
+    }
+
+    private fun lkDownloadBytes(urlStr: String, lkSess: String, maxBytes: Int = 12 * 1024 * 1024): DownloadedFile {
+        fun runOnce(startSess: String): Pair<Boolean, DownloadedFile?> {
+            var curUrl = urlStr
+            var sess = startSess
+            for (hop in 0 until 6) {
+                val u = URI(curUrl)
+                val isLk = u.scheme.equals("https", true) && u.host.equals("lk.etu.ru", true)
+                val conn = (URL(curUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 20_000
+                    readTimeout = 30_000
+                    instanceFollowRedirects = false
+                    setRequestProperty("Accept", "*/*")
+                    if (isLk) {
+                        setRequestProperty("Cookie", "lk_etu_ru_session=$sess")
+                        setRequestProperty("Referer", "$LK_BASE/student")
+                    }
+                }
+                try {
+                    val code = conn.responseCode
+                    val setCookies = mutableListOf<String>()
+                    conn.headerFields.forEach { (k, vals) ->
+                        if (k != null && k.equals("Set-Cookie", true)) {
+                            vals.forEach { setCookies.add(it) }
+                        }
+                    }
+                    if (isLk) {
+                        extractCookie(setCookies, "lk_etu_ru_session")?.takeIf { it.isNotBlank() }?.let {
+                            sess = it
+                            lkCookie = it
+                        }
+                    }
+                    if (code in listOf(301, 302, 303, 307, 308)) {
+                        val loc = conn.getHeaderField("Location") ?: throw RuntimeException("Ошибка переадресации ($code)")
+                        val nxt = URI(curUrl).resolve(loc)
+                        val nhost = nxt.host?.lowercase().orEmpty()
+                        val npath = nxt.path.orEmpty()
+                        if (nhost == "id.etu.ru" || npath.contains("/etuid/auth") || npath.trimEnd('/') == "/login") {
+                            return false to null
+                        }
+                        if (!nxt.scheme.equals("https", true) || !nxt.userInfo.isNullOrEmpty()) {
+                            throw RuntimeException("Небезопасное перенаправление при загрузке файла.")
+                        }
+                        curUrl = nxt.toString()
+                        continue
+                    }
+                    if (code == 401 || code == 403 || code == 419) {
+                        return false to null
+                    }
+                    if (code !in 200..299) {
+                        throw RuntimeException("LK File HTTP $code")
+                    }
+                    val stream = conn.inputStream
+                    val baos = ByteArrayOutputStream()
+                    val buf = ByteArray(16384)
+                    var total = 0
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > maxBytes) {
+                            throw RuntimeException("Файл слишком большой для предпросмотра/загрузки.")
+                        }
+                        baos.write(buf, 0, n)
+                    }
+                    val bytes = baos.toByteArray()
+                    var ctype = conn.contentType?.substringBefore(';')?.trim()?.ifBlank { null } ?: "application/octet-stream"
+                    if (ctype.contains("text/html", true) && isLk) {
+                        val head = String(bytes, 0, minOf(bytes.size, 512), StandardCharsets.UTF_8).lowercase()
+                        if ("id.etu.ru" in head || "/etuid/auth" in head) return false to null
+                    }
+                    val cdName = parseCdFilename(conn.getHeaderField("Content-Disposition"))
+                    val urlName = runCatching { URLDecoder.decode(URI(curUrl).path.substringAfterLast('/'), "UTF-8") }.getOrDefault("")
+                    val fname = sanitizeFilename(cdName ?: urlName, "file")
+                    if (ctype == "application/octet-stream") {
+                        val ext = fname.substringAfterLast('.', "").lowercase()
+                        if (ext.isNotEmpty()) {
+                            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { ctype = it }
+                        }
+                    }
+                    return true to DownloadedFile(bytes, ctype, fname)
+                } finally {
+                    conn.disconnect()
+                }
+            }
+            throw RuntimeException("Слишком много перенаправлений при загрузке файла.")
+        }
+
+        val first = runOnce(lkSess)
+        if (!first.first) {
+            val (ok, renewed) = tryRefreshLkSession(lkSess)
+            if (!ok) throw UnauthorizedException("Сессия ЛК ЛЭТИ истекла — перезайдите через ETU ID.")
+            val second = runOnce(renewed)
+            if (!second.first || second.second == null) {
+                throw UnauthorizedException("Сессия ЛК ЛЭТИ истекла — перезайдите через ETU ID.")
+            }
+            return second.second!!
+        }
+        return first.second ?: throw RuntimeException("Не удалось загрузить файл")
     }
 
     private fun errJson(msg: String): String =

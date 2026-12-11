@@ -536,6 +536,145 @@ def lk_post_form(path, lk_cookie, form_dict):
     return lk_request("POST", path, lk_cookie=lk_cookie, body=encoded, extra_headers=headers)
 
 
+def validate_lk_file_url(raw_url):
+    s = str(raw_url or "").strip()
+    if not s or any(ch in s for ch in ("\r", "\n", "\x00")):
+        return None
+    if s.startswith("/"):
+        if s.startswith("//"):
+            return None
+        s = f"{LK_BASE}{s}"
+    try:
+        p = urllib.parse.urlparse(s)
+    except Exception:
+        return None
+    if p.scheme.lower() != "https":
+        return None
+    if (p.hostname or "").lower() != "lk.etu.ru":
+        return None
+    if p.port not in (None, 443):
+        return None
+    if p.username or p.password:
+        return None
+    return urllib.parse.urlunparse(("https", "lk.etu.ru", p.path or "/", p.params, p.query, ""))
+
+
+def sanitize_filename(name, fallback="file"):
+    base = Path(str(name or "")).name
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", base).strip(" .")
+    return cleaned or fallback
+
+
+def parse_cd_filename(header_val):
+    if not header_val:
+        return None
+    m_star = re.search(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;\s]+)", header_val)
+    if m_star:
+        try:
+            return urllib.parse.unquote(m_star.group(1).strip("\"'"))
+        except Exception:
+            pass
+    m_std = re.search(r'filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)', header_val)
+    if m_std:
+        return (m_std.group(1) or m_std.group(2) or "").strip()
+    return None
+
+
+def lk_refresh_session(lk_cookie):
+    req = urllib.request.Request(
+        f"{LK_BASE}/api/profile/current",
+        method="GET",
+        headers={
+            "Accept": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+            "Cookie": f"lk_etu_ru_session={lk_cookie}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            new_c = extract_cookie_value(resp.headers.get_all("Set-Cookie"), "lk_etu_ru_session")
+            return True, new_c or lk_cookie
+    except Exception:
+        return False, lk_cookie
+
+
+def lk_fetch_file(url, lk_cookie, max_bytes=20 * 1024 * 1024):
+    opener = urllib.request.build_opener(NoRedirectHandler())
+    current_cookie = lk_cookie
+
+    def run_once(sess):
+        cur_url = url
+        refreshed = None
+        for _ in range(6):
+            parsed = urllib.parse.urlparse(cur_url)
+            is_lk = parsed.scheme.lower() == "https" and (parsed.hostname or "").lower() == "lk.etu.ru"
+            hdrs = {"Accept": "*/*"}
+            if is_lk:
+                hdrs["Cookie"] = f"lk_etu_ru_session={sess}"
+                hdrs["Referer"] = f"{LK_BASE}/student"
+            req = urllib.request.Request(cur_url, method="GET", headers=hdrs)
+            try:
+                with opener.open(req, timeout=25) as resp:
+                    if is_lk:
+                        nc = extract_cookie_value(resp.headers.get_all("Set-Cookie"), "lk_etu_ru_session")
+                        if nc:
+                            refreshed = nc
+                    ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip() or "application/octet-stream"
+                    fname = parse_cd_filename(resp.headers.get("Content-Disposition"))
+                    chunks = []
+                    total = 0
+                    while True:
+                        buf = resp.read(65536)
+                        if not buf:
+                            break
+                        total += len(buf)
+                        if total > max_bytes:
+                            raise RuntimeError("Файл слишком большой для предпросмотра/загрузки.")
+                        chunks.append(buf)
+                    data = b"".join(chunks)
+                    if "text/html" in ctype.lower() and is_lk:
+                        head = data[:512].decode("utf-8", errors="ignore").lower()
+                        if "id.etu.ru" in head or "/etuid/auth" in head or "<title>вход" in head:
+                            return "auth", None
+                    return "ok", (data, ctype, fname, cur_url, refreshed)
+            except urllib.error.HTTPError as e:
+                if e.code in (301, 302, 303, 307, 308):
+                    if is_lk:
+                        nc = extract_cookie_value(e.headers.get_all("Set-Cookie"), "lk_etu_ru_session")
+                        if nc:
+                            refreshed = nc
+                            sess = nc
+                    loc = e.headers.get("Location")
+                    if not loc:
+                        raise RuntimeError(f"Ошибка переадресации ({e.code})")
+                    nxt = urllib.parse.urljoin(cur_url, loc)
+                    np = urllib.parse.urlparse(nxt)
+                    nhost = (np.hostname or "").lower()
+                    if nhost == "id.etu.ru" or "/etuid/auth" in np.path or np.path.rstrip("/") == "/login":
+                        return "auth", None
+                    if np.scheme.lower() != "https" or np.username or np.password:
+                        raise RuntimeError("Небезопасное перенаправление при загрузке файла.")
+                    cur_url = nxt
+                    continue
+                if e.code in (401, 403, 419):
+                    return "auth", None
+                raise RuntimeError(f"LK File HTTP {e.code}")
+        raise RuntimeError("Слишком много перенаправлений при загрузке файла.")
+
+    status, payload = run_once(current_cookie)
+    if status == "auth":
+        ok, new_c = lk_refresh_session(current_cookie)
+        if not ok:
+            raise PermissionError("Сессия ЛК ЛЭТИ истекла — перезайдите через ETU ID.")
+        current_cookie = new_c
+        status, payload = run_once(current_cookie)
+        if status == "auth":
+            raise PermissionError("Сессия ЛК ЛЭТИ истекла — перезайдите через ETU ID.")
+        data, ctype, fname, final_url, refreshed = payload
+        return data, ctype, fname, final_url, refreshed or new_c
+    return payload
+
+
 def get_group_stats_cached(cookie, group_id):
     key = (hash(cookie), str(group_id))
     now = time.time()
@@ -940,6 +1079,42 @@ class EtuPulseHandler(BaseHTTPRequestHandler):
                     notifs = raw if isinstance(raw, list) else (raw.get("notifications") or raw.get("data") or [])
                     unread = sum(1 for n in notifs if isinstance(n, dict) and not n.get("read_at"))
                     self.send_json(200, {"notifications": notifs, "unreadCount": unread})
+                    return
+
+                if path == "/api/lk/file":
+                    raw_url = (qs.get("url") or [""])[0]
+                    target_url = validate_lk_file_url(raw_url)
+                    if not target_url:
+                        self.send_json(400, {"error": "Недопустимая ссылка на файл ЛК"})
+                        return
+                    data, ctype, srv_name, final_url, refreshed_cookie = lk_fetch_file(target_url, lk_cookie)
+                    req_name = (qs.get("name") or [""])[0].strip()
+                    url_name = urllib.parse.unquote(Path(urllib.parse.urlparse(final_url).path).name)
+                    fname = sanitize_filename(req_name or srv_name or url_name, "file")
+                    if ctype == "application/octet-stream":
+                        guessed, _ = mimetypes.guess_type(fname)
+                        if guessed:
+                            ctype = guessed
+                    is_dl = (qs.get("download") or ["0"])[0] == "1"
+                    disp = "attachment" if is_dl else "inline"
+                    ascii_name = re.sub(r"[^A-Za-z0-9._-]", "_", fname) or "file"
+                    utf8_name = urllib.parse.quote(fname, safe="")
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "private, max-age=300")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header(
+                        "Content-Disposition",
+                        f'{disp}; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_name}',
+                    )
+                    if refreshed_cookie and refreshed_cookie != lk_cookie:
+                        self.send_header(
+                            "Set-Cookie",
+                            f"etu_lk_session={refreshed_cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age=5184000",
+                        )
+                    self.end_headers()
+                    self.wfile.write(data)
                     return
 
                 if path == "/api/lk/counters":

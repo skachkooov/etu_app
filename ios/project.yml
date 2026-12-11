@@ -35,8 +35,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ru.etupulse.app
         PRODUCT_NAME: EtuPulse
-        MARKETING_VERSION: "1.0.8"
-        CURRENT_PROJECT_VERSION: "9"
+        MARKETING_VERSION: "1.0.9"
+        CURRENT_PROJECT_VERSION: "10"
         INFOPLIST_FILE: EtuPulse/Info.plist
         CODE_SIGN_ENTITLEMENTS: EtuPulse/EtuPulse.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -58,8 +58,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ru.etupulse.app.widget
         PRODUCT_NAME: EtuPulseWidget
-        MARKETING_VERSION: "1.0.8"
-        CURRENT_PROJECT_VERSION: "9"
+        MARKETING_VERSION: "1.0.9"
+        CURRENT_PROJECT_VERSION: "10"
         INFOPLIST_FILE: EtuPulseWidget/Info.plist
         CODE_SIGN_ENTITLEMENTS: EtuPulseWidget/EtuPulseWidget.entitlements
         GENERATE_INFOPLIST_FILE: NO
