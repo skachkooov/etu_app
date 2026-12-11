@@ -18,7 +18,10 @@ import java.nio.charset.StandardCharsets
 import java.time.LocalDate
 import java.util.concurrent.ConcurrentHashMap
 
-class EtuBackend(context: Context) {
+class EtuBackend(
+    private val context: Context,
+    private val requestNotifPermission: (() -> Unit)? = null
+) {
 
     companion object {
         private const val MOBILE_BASE = "https://digital.etu.ru/api/mobile"
@@ -31,24 +34,21 @@ class EtuBackend(context: Context) {
         private const val GROUP_STATS_TTL_MS = 60_000L
     }
 
-    private val prefs = context.getSharedPreferences("etu_pulse_session", Context.MODE_PRIVATE)
+    private val secureStore = SecureStore(context)
+    private val nativeStore = NativeScheduleStore(context)
     private val publicCache = ConcurrentHashMap<String, Pair<Long, String>>()
     private val groupStatsCache = ConcurrentHashMap<String, Pair<Long, String>>()
 
     private var attCookie: String?
-        get() = prefs.getString("att_cookie", null)?.takeIf { it.isNotBlank() }
+        get() = secureStore.get("att_cookie")
         set(value) {
-            prefs.edit().apply {
-                if (value.isNullOrBlank()) remove("att_cookie") else putString("att_cookie", value)
-            }.apply()
+            secureStore.set("att_cookie", value)
         }
 
     private var lkCookie: String?
-        get() = prefs.getString("lk_cookie", null)?.takeIf { it.isNotBlank() }
+        get() = secureStore.get("lk_cookie")
         set(value) {
-            prefs.edit().apply {
-                if (value.isNullOrBlank()) remove("lk_cookie") else putString("lk_cookie", value)
-            }.apply()
+            secureStore.set("lk_cookie", value)
         }
 
     fun handle(method: String, rawUrl: String, bodyStr: String): Pair<Int, String> {
@@ -128,6 +128,7 @@ class EtuBackend(context: Context) {
                     val (newAtt, newLk, userObj) = etuIdLogin(email, password)
                     attCookie = newAtt
                     lkCookie = newLk
+                    nativeStore.resetLkBaseline()
                     val res = JSONObject()
                     res.put("user", userObj)
                     res.put("lkConnected", newLk != null)
@@ -161,8 +162,11 @@ class EtuBackend(context: Context) {
                     }
                     attCookie = null
                     lkCookie = null
+                    nativeStore.resetLkBaseline()
                     200 to """{"ok":true}"""
                 }
+
+                path.startsWith("/api/native/") -> handleNative(m, path, bodyStr)
 
                 path.startsWith("/api/lk/") -> handleLk(m, path, uri, bodyStr)
 
@@ -434,6 +438,67 @@ class EtuBackend(context: Context) {
 
         if (path == "/api/lk/profile") {
             return 200 to lkRequest("/api/profile/current", lk)
+        }
+
+        if (path == "/api/lk/max-link") {
+            val raw = lkRequest("/api/profile/messenger-max-edu-group-link", lk)
+            val url = extractFirstUrl(raw)
+            val groupName = runCatching { JSONObject(raw.trim()).optString("edu_group_name", "") }.getOrNull()
+            return 200 to JSONObject().apply {
+                put("url", url ?: JSONObject.NULL)
+                if (!groupName.isNullOrBlank()) put("groupName", groupName)
+            }.toString()
+        }
+
+        if (path == "/api/lk/medical") {
+            val profile = JSONObject(lkRequest("/api/profile/current", lk))
+            val uid = if (profile.has("id") && !profile.isNull("id")) {
+                profile.opt("id")?.toString()
+            } else {
+                profile.optJSONObject("user")?.opt("id")?.toString()
+            }
+            if (uid.isNullOrBlank()) {
+                return 200 to JSONObject().apply {
+                    put("active", JSONArray())
+                    put("entries", JSONArray())
+                    put("exemption", JSONObject.NULL)
+                }.toString()
+            }
+            val encUid = URLEncoder.encode(uid, "UTF-8")
+            val activeRaw = lkRequest("/api/medical-document/active/user/$encUid?page=1", lk)
+            val entriesRaw = runCatching { lkRequest("/api/medical-document/user/$encUid?page=1", lk) }.getOrNull()
+
+            fun extractItems(rawStr: String?): JSONArray {
+                val out = JSONArray()
+                if (rawStr.isNullOrBlank()) return out
+                val t = rawStr.trim()
+                val arr = when {
+                    t.startsWith("{") -> JSONObject(t).optJSONArray("data") ?: JSONArray()
+                    t.startsWith("[") -> JSONArray(t)
+                    else -> JSONArray()
+                }
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    if (obj.optInt("id", 0) != -1) out.put(obj)
+                }
+                return out
+            }
+
+            val active = extractItems(activeRaw)
+            val entries = extractItems(entriesRaw)
+            var exemption: Any = JSONObject.NULL
+            if (active.length() > 0) {
+                val first = active.optJSONObject(0)
+                val stEx = first?.optJSONObject("student")?.opt("fluorography_medical_exemption")
+                val wkEx = first?.optJSONObject("worker")?.opt("fluorography_medical_exemption")
+                if (stEx != null && stEx !== JSONObject.NULL) exemption = stEx
+                else if (wkEx != null && wkEx !== JSONObject.NULL) exemption = wkEx
+            }
+            return 200 to JSONObject().apply {
+                put("active", active)
+                put("entries", entries)
+                put("exemption", exemption)
+            }.toString()
         }
 
         if (path == "/api/lk/gradebook") {
@@ -1082,6 +1147,211 @@ class EtuBackend(context: Context) {
                 ?: obj.optString("error").takeIf { it.isNotBlank() }
                 ?: "Неверный логин или пароль ETU ID."
         }.getOrElse { "Неверный логин или пароль ETU ID." }
+    }
+
+    private fun handleNative(method: String, path: String, bodyStr: String): Pair<Int, String> {
+        if (path == "/api/native/info" && method == "GET") {
+            val ver = runCatching {
+                context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""
+            }.getOrDefault("")
+            return 200 to JSONObject().apply {
+                put("platform", "android")
+                put("widget", true)
+                put("notifications", true)
+                put("version", ver)
+            }.toString()
+        }
+
+        if (path == "/api/native/settings" && method == "GET") {
+            val s = nativeStore.loadSettings()
+            return 200 to JSONObject().apply {
+                put("lessonReminders", s.lessonReminders)
+                put("leadMinutes", s.leadMinutes)
+                put("lkAlerts", s.lkAlerts)
+                put("permission", NotificationHelper.permissionState(context))
+            }.toString()
+        }
+
+        if (path == "/api/native/settings" && method == "POST") {
+            val body = JSONObject(bodyStr.ifBlank { "{}" })
+            val old = nativeStore.loadSettings()
+            val updated = NativeSettings(
+                lessonReminders = if (body.has("lessonReminders")) body.optBoolean("lessonReminders", old.lessonReminders) else old.lessonReminders,
+                leadMinutes = if (body.has("leadMinutes")) NativeScheduleStore.clampLead(body.optInt("leadMinutes", old.leadMinutes)) else old.leadMinutes,
+                lkAlerts = if (body.has("lkAlerts")) body.optBoolean("lkAlerts", old.lkAlerts) else old.lkAlerts
+            )
+            nativeStore.saveSettings(updated)
+
+            if (updated.lkAlerts && !old.lkAlerts) {
+                nativeStore.resetLkBaseline()
+            }
+
+            var perm = NotificationHelper.permissionState(context)
+            if ((updated.lessonReminders || updated.lkAlerts) && perm != "granted" && requestNotifPermission != null) {
+                requestNotifPermission.invoke()
+                perm = "requested"
+            }
+
+            NotificationHelper.rescheduleAll(context)
+            if (updated.lkAlerts && !old.lkAlerts && perm == "granted") {
+                runCatching { checkLkAlerts() }
+            }
+
+            return 200 to JSONObject().apply {
+                put("ok", true)
+                put("permission", perm)
+            }.toString()
+        }
+
+        if (path == "/api/native/sync" && method == "POST") {
+            val body = JSONObject(bodyStr.ifBlank { "{}" })
+            val rawLessons = body.optJSONArray("lessons")
+                ?: return 400 to errJson("Некорректные данные расписания")
+            val group = body.optString("group", "").trim()
+            val lessons = ArrayList<NativeLesson>(rawLessons.length())
+            val limit = minOf(rawLessons.length(), 2000)
+            for (i in 0 until limit) {
+                val d = rawLessons.optJSONObject(i) ?: continue
+                val s = d.optLong("startMs", 0L)
+                val e = d.optLong("endMs", 0L)
+                if (e <= s) continue
+                lessons.add(
+                    NativeLesson(
+                        id = d.optString("id", s.toString()),
+                        startMs = s,
+                        endMs = e,
+                        title = d.optString("title", "").trim(),
+                        kind = d.optString("kind", "").trim(),
+                        room = d.optString("room", "").trim(),
+                        teacher = d.optString("teacher", "").trim()
+                    )
+                )
+            }
+            lessons.sortBy { it.startMs }
+            nativeStore.saveSchedule(
+                NativeSchedule(
+                    group = group,
+                    updatedMs = System.currentTimeMillis(),
+                    lessons = lessons
+                )
+            )
+            NextLessonWidgetProvider.updateAll(context)
+            NotificationHelper.rescheduleAll(context)
+            return 200 to JSONObject().apply {
+                put("ok", true)
+                put("count", lessons.size)
+            }.toString()
+        }
+
+        if (path == "/api/native/test-notification" && method == "POST") {
+            if (NotificationHelper.permissionState(context) != "granted") {
+                return 200 to JSONObject().apply {
+                    put("ok", false)
+                    put("error", "Разрешите уведомления в настройках Android")
+                }.toString()
+            }
+            val posted = NotificationHelper.postNotification(
+                context = context,
+                channelId = NotificationHelper.CHANNEL_LESSONS,
+                id = 9999,
+                title = "ЛЭТИ Пульс",
+                body = "ЛЭТИ Пульс — уведомления работают"
+            )
+            return 200 to if (posted) """{"ok":true}""" else errJson("Не удалось показать уведомление")
+        }
+
+        return 404 to errJson("Неизвестный маршрут")
+    }
+
+    fun checkLkAlerts(): Boolean {
+        if (!nativeStore.loadSettings().lkAlerts) return false
+        val lk = lkCookie ?: return false
+        if (NotificationHelper.permissionState(context) != "granted") return false
+
+        val countersObj = runCatching {
+            JSONObject(lkRequest("/api/profile/menu_counters", lk))
+        }.getOrNull() ?: return false
+
+        val msgs = countersObj.optJSONObject("messages_to")?.optInt("count")
+        val anns = countersObj.optJSONObject("announcements")?.optInt("count")
+
+        val notifsUnread: Int? = runCatching {
+            val raw = lkRequest("/api/profile/notifications", lk).trim()
+            val arr = when {
+                raw.startsWith("[") -> JSONArray(raw)
+                raw.startsWith("{") -> {
+                    val obj = JSONObject(raw)
+                    obj.optJSONArray("notifications") ?: obj.optJSONArray("data") ?: JSONArray()
+                }
+                else -> JSONArray()
+            }
+            var cnt = 0
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                if (item.isNull("read_at") || item.optString("read_at", "").isBlank()) cnt++
+            }
+            cnt
+        }.getOrNull()
+
+        if (nativeStore.updateCounterAndCheckGrowth("messages", msgs) && msgs != null) {
+            NotificationHelper.postNotification(
+                context, NotificationHelper.CHANNEL_LK, 2001,
+                "Новое сообщение в ЛК", "Непрочитанных сообщений: $msgs"
+            )
+        }
+        if (nativeStore.updateCounterAndCheckGrowth("announcements", anns) && anns != null) {
+            NotificationHelper.postNotification(
+                context, NotificationHelper.CHANNEL_LK, 2002,
+                "Новое объявление", "Непрочитанных объявлений: $anns"
+            )
+        }
+        if (nativeStore.updateCounterAndCheckGrowth("notifications", notifsUnread) && notifsUnread != null) {
+            NotificationHelper.postNotification(
+                context, NotificationHelper.CHANNEL_LK, 2003,
+                "Новое уведомление ЛК", "Непрочитанных уведомлений: $notifsUnread"
+            )
+        }
+        return true
+    }
+
+    private fun extractFirstUrl(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.lowercase().startsWith("http") && !trimmed.contains('\n') &&
+            !trimmed.startsWith("{") && !trimmed.startsWith("[")
+        ) {
+            return trimmed
+        }
+        fun findIn(v: Any?): String? {
+            return when (v) {
+                is String -> v.trim().takeIf { it.lowercase().startsWith("http") }
+                is JSONObject -> {
+                    val keys = v.keys().asSequence().toList().sorted()
+                    for (k in keys) {
+                        val found = findIn(v.opt(k))
+                        if (found != null) return found
+                    }
+                    null
+                }
+                is JSONArray -> {
+                    for (i in 0 until v.length()) {
+                        val found = findIn(v.opt(i))
+                        if (found != null) return found
+                    }
+                    null
+                }
+                else -> null
+            }
+        }
+        return runCatching {
+            val parsed: Any = when {
+                trimmed.startsWith("{") -> JSONObject(trimmed)
+                trimmed.startsWith("[") -> JSONArray(trimmed)
+                trimmed.startsWith("\"") -> JSONObject("{\"v\":$trimmed}").getString("v")
+                else -> return@runCatching null
+            }
+            findIn(parsed)
+        }.getOrNull()
     }
 
     private fun errJson(msg: String): String =

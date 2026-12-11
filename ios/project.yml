@@ -24,18 +24,46 @@ targets:
         excludes:
           - "**/.DS_Store"
           - "www/**"
+      - path: Shared
       - path: EtuPulse/www
         type: folder
         buildPhase: resources
+    dependencies:
+      - target: EtuPulseWidget
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ru.etupulse.app
         PRODUCT_NAME: EtuPulse
-        MARKETING_VERSION: "1.0.5"
-        CURRENT_PROJECT_VERSION: "6"
+        MARKETING_VERSION: "1.0.6"
+        CURRENT_PROJECT_VERSION: "7"
         INFOPLIST_FILE: EtuPulse/Info.plist
+        CODE_SIGN_ENTITLEMENTS: EtuPulse/EtuPulse.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: NO
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
         CODE_SIGN_IDENTITY: ""
+
+  EtuPulseWidget:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: EtuPulseWidget
+        excludes:
+          - "**/.DS_Store"
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ru.etupulse.app.widget
+        PRODUCT_NAME: EtuPulseWidget
+        MARKETING_VERSION: "1.0.6"
+        CURRENT_PROJECT_VERSION: "7"
+        INFOPLIST_FILE: EtuPulseWidget/Info.plist
+        CODE_SIGN_ENTITLEMENTS: EtuPulseWidget/EtuPulseWidget.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"

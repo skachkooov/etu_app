@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   --bg: #f2f2f7;
   --surface: #ffffff;
   --surface-alt: #f9f9fb;
@@ -20,6 +21,7 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
+    color-scheme: dark;
     --bg: #000000;
     --surface: #1c1c1e;
     --surface-alt: #2c2c2e;
@@ -39,6 +41,7 @@
 }
 
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --bg: #000000;
   --surface: #1c1c1e;
   --surface-alt: #2c2c2e;
@@ -842,6 +845,22 @@ body.sheet-open .tab-bar {
   display: none;
 }
 
+/* Fade hint: chips row can be scrolled sideways */
+.year-chips.fade-r {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 34px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 34px), transparent);
+}
+
+.year-chips.fade-l {
+  -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 34px), transparent);
+  mask-image: linear-gradient(to left, #000 calc(100% - 34px), transparent);
+}
+
+.year-chips.fade-r.fade-l {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 34px, #000 calc(100% - 34px), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 34px, #000 calc(100% - 34px), transparent);
+}
+
 .year-chip {
   flex: 0 0 auto;
   border: 1px solid var(--border);
@@ -1048,8 +1067,11 @@ body.sheet-open .tab-bar {
   border-radius: 16px;
   font-size: 14px;
   line-height: 1.4;
-  white-space: pre-wrap;
   word-break: break-word;
+}
+
+.chat-text {
+  white-space: pre-wrap;
 }
 
 .chat-row.me .chat-bubble {

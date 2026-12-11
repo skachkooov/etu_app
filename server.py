@@ -372,6 +372,23 @@ def lk_request(method, path, lk_cookie, body=None, extra_headers=None):
         raise RuntimeError(f"LK HTTP {e.code}: {raw[:220]}")
 
 
+def extract_first_url(obj):
+    if isinstance(obj, str):
+        t = obj.strip()
+        return t if t.lower().startswith("http") else None
+    if isinstance(obj, dict):
+        for k in sorted(obj.keys()):
+            found = extract_first_url(obj[k])
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = extract_first_url(item)
+            if found:
+                return found
+    return None
+
+
 def parse_hhmm_sec(val):
     m = re.match(r"^(\d{1,2}):(\d{2})$", str(val or "").strip())
     if not m:
@@ -744,6 +761,45 @@ class EtuPulseHandler(BaseHTTPRequestHandler):
                 if path == "/api/lk/profile":
                     data = lk_request("GET", "/api/profile/current", lk_cookie=lk_cookie)
                     self.send_json(200, data)
+                    return
+
+                if path == "/api/lk/max-link":
+                    raw = lk_request("GET", "/api/profile/messenger-max-edu-group-link", lk_cookie=lk_cookie)
+                    url = extract_first_url(raw)
+                    res_obj = {"url": url}
+                    if isinstance(raw, dict) and raw.get("edu_group_name"):
+                        res_obj["groupName"] = raw.get("edu_group_name")
+                    self.send_json(200, res_obj)
+                    return
+
+                if path == "/api/lk/medical":
+                    profile = lk_request("GET", "/api/profile/current", lk_cookie=lk_cookie)
+                    uid = profile.get("id") or (profile.get("user") or {}).get("id")
+                    if not uid:
+                        self.send_json(200, {"active": [], "entries": [], "exemption": None})
+                        return
+                    enc_uid = urllib.parse.quote(str(uid))
+                    active_raw = lk_request("GET", f"/api/medical-document/active/user/{enc_uid}?page=1", lk_cookie=lk_cookie)
+                    try:
+                        entries_raw = lk_request("GET", f"/api/medical-document/user/{enc_uid}?page=1", lk_cookie=lk_cookie)
+                    except Exception:
+                        entries_raw = {}
+
+                    def norm_med(payload):
+                        arr = payload.get("data") if isinstance(payload, dict) else payload
+                        if not isinstance(arr, list):
+                            return []
+                        return [x for x in arr if isinstance(x, dict) and x.get("id") != -1]
+
+                    active = norm_med(active_raw)
+                    entries = norm_med(entries_raw)
+                    exemption = None
+                    if active:
+                        first = active[0]
+                        st = first.get("student") or {}
+                        wk = first.get("worker") or {}
+                        exemption = st.get("fluorography_medical_exemption") or wk.get("fluorography_medical_exemption")
+                    self.send_json(200, {"active": active, "entries": entries, "exemption": exemption})
                     return
 
                 if path == "/api/lk/gradebook":

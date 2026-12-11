@@ -10,7 +10,6 @@ struct WebAppView: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.userContentController.add(context.coordinator, name: "etuBridge")
-        config.preferences.setValue(true, forKey: "allowFileAccessFromFileURLs")
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
@@ -36,13 +35,24 @@ struct WebAppView: UIViewRepresentable {
             didReceive message: WKScriptMessage
         ) {
             guard message.name == "etuBridge",
+                  message.frameInfo.isMainFrame,
                   let dict = message.body as? [String: Any],
-                  let id = dict["id"] as? String,
-                  let method = dict["method"] as? String,
+                  let rawId = dict["id"] as? String,
+                  let rawMethod = dict["method"] as? String,
                   let url = dict["url"] as? String else {
                 return
             }
+            // id попадает в JS-строку — оставляем только безопасные символы.
+            let safeId = String(rawId.unicodeScalars.filter { Coordinator.safeIdScalars.contains($0) })
+            if safeId.isEmpty { return }
             let body = dict["body"] as? String ?? ""
+            let method = rawMethod.uppercased()
+
+            // Мост принимает только API-запросы и whitelist методов.
+            guard Coordinator.allowedMethods.contains(method), url.hasPrefix("/api/") else {
+                reply(id: safeId, status: 400, json: #"{"error":"Недопустимый запрос"}"#)
+                return
+            }
 
             Task {
                 let (status, jsonText) = await EtuNativeBackend.shared.handle(
@@ -50,12 +60,22 @@ struct WebAppView: UIViewRepresentable {
                     rawURL: url,
                     bodyStr: body
                 )
-                let b64 = Data(jsonText.utf8).base64EncodedString()
-                let safeId = id.replacingOccurrences(of: "'", with: "")
-                let js = "window.__etuNativeResolveBase64('\(safeId)', \(status), '\(b64)')"
-                await MainActor.run {
-                    self.webView?.evaluateJavaScript(js, completionHandler: nil)
-                }
+                self.reply(id: safeId, status: status, json: jsonText)
+            }
+        }
+
+        private static let allowedMethods: Set<String> = ["GET", "POST", "PATCH", "DELETE"]
+        private static let safeIdScalars: CharacterSet = {
+            var set = CharacterSet.alphanumerics
+            set.insert(charactersIn: "-_")
+            return set
+        }()
+
+        private func reply(id: String, status: Int, json: String) {
+            let b64 = Data(json.utf8).base64EncodedString()
+            let js = "window.__etuNativeResolveBase64('\(id)', \(status), '\(b64)')"
+            Task { @MainActor in
+                self.webView?.evaluateJavaScript(js, completionHandler: nil)
             }
         }
 
@@ -66,7 +86,7 @@ struct WebAppView: UIViewRepresentable {
         ) {
             if let url = navigationAction.request.url,
                let scheme = url.scheme?.lowercased(),
-               scheme == "http" || scheme == "https" {
+               scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel" {
                 UIApplication.shared.open(url)
                 decisionHandler(.cancel)
                 return

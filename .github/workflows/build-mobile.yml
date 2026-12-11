@@ -95,6 +95,7 @@ jobs:
         run: |
           mkdir -p Payload
           cp -R build/EtuPulse.app Payload/EtuPulse.app
+          ls -la Payload/EtuPulse.app/PlugIns/ || true
           zip -qr ../EtuPulse.ipa Payload
           ls -lh ../EtuPulse.ipa
 

@@ -3,6 +3,7 @@ const LS_TEACHER = "etu_pwa_teacher";
 const LS_NOTES = "etu_pwa_notes";
 const LS_THEME = "etu_pwa_theme";
 const LS_CACHE = "etu_pwa_cache_";
+const LS_HAD_USER = "etu_pwa_had_user";
 
 const state = {
   tab: "today",
@@ -14,6 +15,7 @@ const state = {
   statsScope: "personal", // personal | group
 
   user: null,
+  authPending: localStorage.getItem(LS_HAD_USER) === "1",
   lkConnected: false,
   lkMyUserId: null,
   groupNumber: localStorage.getItem(LS_GROUP) || "4101",
@@ -37,6 +39,9 @@ const state = {
 
   weekLessons: [],
   studentStats: [],
+  statsLoaded: false,
+  native: null,
+  nativeSettings: null,
   groupStats: null,
   pacsRecords: [],
   myGroupStudents: [],
@@ -50,6 +55,8 @@ const state = {
   lkCounters: null,
   lkMessages: null,
   lkAnnouncements: null,
+  lkMedical: null,
+  lkMaxLink: null,
 
   notes: loadJSON(LS_NOTES, {}),
   theme: localStorage.getItem(LS_THEME) || "auto",
@@ -144,6 +151,48 @@ function formatDateTime(iso) {
     month: "short",
     hour: "2-digit",
     minute: "2-digit",
+  });
+}
+
+function formatShortDateRu(raw) {
+  if (!raw) return "—";
+  const m = String(raw).match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return `${m[3]}.${m[2]}.${m[1]}`;
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return String(raw);
+  return d.toLocaleDateString("ru-RU");
+}
+
+function daysUntilDate(raw) {
+  if (!raw) return null;
+  const m = String(raw).match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const target = m
+    ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59)
+    : new Date(raw);
+  if (Number.isNaN(target.getTime())) return null;
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  return Math.ceil((target - today) / 86400000) - 1;
+}
+
+function updateChipFade(el) {
+  if (!el) return;
+  const max = el.scrollWidth - el.clientWidth;
+  if (max <= 4) {
+    el.classList.remove("fade-l", "fade-r");
+    return;
+  }
+  el.classList.toggle("fade-l", el.scrollLeft > 4);
+  el.classList.toggle("fade-r", el.scrollLeft < max - 4);
+}
+
+function attachChipFades(container = document) {
+  container.querySelectorAll(".year-chips").forEach((el) => {
+    updateChipFade(el);
+    if (!el.dataset.fadeBound) {
+      el.dataset.fadeBound = "1";
+      el.addEventListener("scroll", () => updateChipFade(el), { passive: true });
+    }
   });
 }
 
@@ -352,8 +401,80 @@ async function bootstrap() {
     loadSemesterAndGroups(),
     loadSchedule(state.groupNumber),
     restoreUser(),
+    loadNativeInfo(),
   ]);
+  state.authPending = false;
   render();
+  syncNativeSchedule();
+}
+
+async function loadNativeInfo() {
+  if (!isNativeApp()) return;
+  try {
+    const [info, settings] = await Promise.all([
+      apiFetch("/api/native/info"),
+      apiFetch("/api/native/settings").catch(() => null),
+    ]);
+    state.native = info;
+    if (settings) state.nativeSettings = settings;
+  } catch {}
+}
+
+function buildUpcomingNativeLessons() {
+  const result = [];
+  const seen = new Set();
+  const now = Date.now();
+  const horizon = now + 15 * 86400000;
+  for (let wOff = 0; wOff <= 2; wOff++) {
+    const wm = getWeekMeta(wOff);
+    for (let dayIdx = 0; dayIdx < 6; dayIdx++) {
+      const d = wm.dates[dayIdx];
+      const y = d.getFullYear();
+      const m = d.getMonth();
+      const day = d.getDate();
+      const raw = state.scheduleDays[String(dayIdx)]?.lessons || [];
+      for (const l of raw) {
+        if (l.week && l.week !== "0" && l.week !== wm.parity) continue;
+        const sm = String(l.start_time || "").match(/^(\d{1,2}):(\d{2})$/);
+        const em = String(l.end_time || "").match(/^(\d{1,2}):(\d{2})$/);
+        if (!sm || !em) continue;
+        // ETU расписание всегда в часовом поясе Москвы (UTC+3).
+        const startMs = Date.UTC(y, m, day, Number(sm[1]) - 3, Number(sm[2]), 0);
+        const endMs = Date.UTC(y, m, day, Number(em[1]) - 3, Number(em[2]), 0);
+        if (endMs <= now - 3600000 || startMs > horizon) continue;
+        const id = `${y}-${m + 1}-${day}_${l.start_time}_${l.name || ""}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        result.push({
+          id,
+          startMs,
+          endMs,
+          title: l.name || "Занятие",
+          kind: subjectMeta(l.subjectType).label,
+          room: l.room || "",
+          teacher: [l.teacher, l.second_teacher].filter(Boolean).join(", "),
+        });
+      }
+    }
+  }
+  result.sort((a, b) => a.startMs - b.startMs);
+  return result;
+}
+
+async function syncNativeSchedule(showToast = false) {
+  if (!isNativeApp()) return;
+  try {
+    const lessons = buildUpcomingNativeLessons();
+    await apiFetch("/api/native/sync", {
+      method: "POST",
+      body: JSON.stringify({ group: state.groupNumber, lessons }),
+    });
+    if (showToast) {
+      toast(`Виджет обновлён (пар: ${lessons.length})`, "success");
+    }
+  } catch (e) {
+    if (showToast) toast(e.message || "Не удалось обновить виджет", "error");
+  }
 }
 
 async function loadServerInfo() {
@@ -391,6 +512,7 @@ async function loadSchedule(groupNum = state.groupNumber) {
     });
     saveCache(`sched_${groupNum}`, payload);
     saveCache(`exams_${groupNum}`, state.exams);
+    syncNativeSchedule();
   } catch (e) {
     state.errors.schedule = e.message;
   } finally {
@@ -552,6 +674,10 @@ async function restoreUser() {
     const data = await apiFetch("/api/auth/me");
     state.user = data.user || null;
     state.lkConnected = !!data.lkConnected;
+    state.authPending = false;
+    if (state.user) localStorage.setItem(LS_HAD_USER, "1");
+    else localStorage.removeItem(LS_HAD_USER);
+    render();
     const grpNum = userGroupNumber(state.user);
     if (grpNum && grpNum !== state.groupNumber) {
       state.groupNumber = grpNum;
@@ -565,27 +691,32 @@ async function restoreUser() {
   } catch (e) {
     state.user = null;
     state.lkConnected = false;
+    state.authPending = false;
   }
 }
 
 async function loadLkData(force = false) {
   if (!state.user || !state.lkConnected) return;
-  if (!force && (state.lkGradebook || state.lkHostel || state.lkNotifications || state.lkCounters)) return;
+  if (!force && (state.lkGradebook || state.lkHostel || state.lkNotifications || state.lkCounters || state.lkMedical)) return;
   state.loading.lk = true;
   render();
   try {
-    const [gb, hs, sc, nf, cnt] = await Promise.allSettled([
+    const [gb, hs, sc, nf, cnt, med, mx] = await Promise.allSettled([
       apiFetch("/api/lk/gradebook"),
       apiFetch("/api/lk/hostel"),
       apiFetch("/api/lk/scholarships"),
       apiFetch("/api/lk/notifications"),
       apiFetch("/api/lk/counters"),
+      apiFetch("/api/lk/medical"),
+      apiFetch("/api/lk/max-link"),
     ]);
     if (gb.status === "fulfilled") state.lkGradebook = gb.value;
     if (hs.status === "fulfilled") state.lkHostel = hs.value;
     if (sc.status === "fulfilled") state.lkScholarships = sc.value;
     if (nf.status === "fulfilled") state.lkNotifications = nf.value;
     if (cnt.status === "fulfilled") state.lkCounters = cnt.value;
+    if (med.status === "fulfilled") state.lkMedical = med.value;
+    if (mx.status === "fulfilled") state.lkMaxLink = mx.value;
     if (
       gb.status === "rejected" &&
       gb.reason?.status === 401 &&
@@ -653,6 +784,7 @@ async function loadStats() {
     state.errors.stats = e.message;
   } finally {
     state.loading.stats = false;
+    state.statsLoaded = true;
     render();
   }
 }
@@ -686,6 +818,7 @@ async function submitLogin(email, password) {
     });
     state.user = res.user;
     state.lkConnected = !!res.lkConnected;
+    localStorage.setItem(LS_HAD_USER, "1");
     closeSheet();
     toast("Вы вошли через ETU ID", "success");
     const grpNum = userGroupNumber(state.user);
@@ -714,6 +847,7 @@ async function submitCookieLogin(cookieVal) {
     });
     state.user = res.user;
     state.lkConnected = !!res.lkConnected;
+    localStorage.setItem(LS_HAD_USER, "1");
     closeSheet();
     toast("Вход выполнен", "success");
     const grpNum = userGroupNumber(state.user);
@@ -734,6 +868,7 @@ async function submitCookieLogin(cookieVal) {
 async function logout() {
   await apiFetch("/api/auth/logout", { method: "POST", body: "{}" }).catch(() => {});
   state.user = null;
+  localStorage.removeItem(LS_HAD_USER);
   state.lkConnected = false;
   state.lkMyUserId = null;
   state.lkGradebook = null;
@@ -743,8 +878,11 @@ async function logout() {
   state.lkCounters = null;
   state.lkMessages = null;
   state.lkAnnouncements = null;
+  state.lkMedical = null;
+  state.lkMaxLink = null;
   state.weekLessons = [];
   state.studentStats = [];
+  state.statsLoaded = false;
   state.groupStats = null;
   state.pacsRecords = [];
   state.myGroupStudents = [];
@@ -921,8 +1059,10 @@ async function openLeaderMarkSheet(lesson, readOnly = false) {
     return;
   }
 
-  if (!readOnly) {
-    const saveBtn = document.getElementById("lm-save");
+  if (document.getElementById("sheet-backdrop").classList.contains("hidden")) return; // closed while loading
+
+  const saveBtn = document.getElementById("lm-save");
+  if (!readOnly && saveBtn) {
     saveBtn.disabled = false;
     saveBtn.onclick = async () => {
       saveBtn.disabled = true;
@@ -1413,6 +1553,10 @@ function totalLkUnreadCount() {
   );
 }
 
+function weekShortLabel(wm) {
+  return state.scheduleShowAllWeeks ? "Обе недели" : `Неделя ${wm.weekNumber} (${wm.parity}-я)`;
+}
+
 function render() {
   document.querySelectorAll(".tab-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === state.tab);
@@ -1455,7 +1599,7 @@ function render() {
     titleEl.textContent = "Расписание";
     if (state.scheduleMode === "teachers") {
       subEl.textContent = state.selectedTeacher
-        ? `Неделя ${wm.weekNumber} (${wm.parity}-я) • ${state.selectedTeacher.initials}`
+        ? `${weekShortLabel(wm)} • ${state.selectedTeacher.initials}`
         : "Поиск расписания преподавателя";
       actionsEl.innerHTML = `<button class="btn btn-soft btn-sm" id="hdr-teach">${state.selectedTeacher ? esc(state.selectedTeacher.initials) : "Преподаватель"} ▾</button>`;
       document.getElementById("hdr-teach").onclick = () => openTeacherPickerSheet();
@@ -1465,7 +1609,7 @@ function render() {
       document.getElementById("hdr-rooms-ref").onclick = () =>
         loadFreeRooms(state.scheduleDay, wm.parity, true);
     } else {
-      subEl.textContent = `Неделя ${wm.weekNumber} (${wm.parity}-я) • гр. ${state.groupNumber}`;
+      subEl.textContent = `${weekShortLabel(wm)} • гр. ${state.groupNumber}`;
       actionsEl.innerHTML = `<button class="btn btn-soft btn-sm" id="hdr-grp">Гр. ${esc(state.groupNumber)} ▾</button>`;
       document.getElementById("hdr-grp").onclick = () => openGroupPickerSheet();
     }
@@ -1484,9 +1628,14 @@ function render() {
     actionsEl.innerHTML = "";
     renderProfile(main);
   }
+  attachChipFades(main);
 }
 
 function renderToday(main) {
+  if (state.authPending) {
+    main.innerHTML = `<div class="card center muted" style="padding:28px 16px;">Загрузка…</div>`;
+    return;
+  }
   const seg = `
     <div class="segmented">
       ${[
@@ -1752,11 +1901,15 @@ function publicLessonCardHtml(l, dayIdx, opts = {}) {
         ${note.answeredTeacher ? `<span class="pill pill-green">✋ Ответил</span>` : ""}
         ${note.hasDebt ? `<span class="pill pill-orange">⚠️ Долг</span>` : ""}
         <span class="spacer"></span>
-        <button class="icon-btn" type="button" data-note-key="${esc(noteKey)}" data-note-title="${esc(l.name)}" data-note-sub="${esc(l.start_time + "–" + l.end_time + (subInfo ? " • " + subInfo : ""))}">
+        ${
+          isTeacher
+            ? ""
+            : `<button class="icon-btn" type="button" data-note-key="${esc(noteKey)}" data-note-title="${esc(l.name)}" data-note-sub="${esc(l.start_time + "–" + l.end_time + (subInfo ? " • " + subInfo : ""))}">
           ${note.comment || note.answeredTeacher || note.hasDebt || note.attendedSelf ? "📝" : "✏️"}
-        </button>
+        </button>`
+        }
       </div>
-      ${note.comment?.trim() ? `<div class="note-preview">${esc(note.comment)}</div>` : ""}
+      ${!isTeacher && note.comment?.trim() ? `<div class="note-preview">${esc(note.comment)}</div>` : ""}
     </div>
   `;
 }
@@ -1806,7 +1959,7 @@ function evaluateRoomStatus(room, checkStart, checkEnd) {
       sub: minsFree > 0 ? `Окно ~${formatDurationHm(minsFree)}, далее: ${nextBusy.n}` : `Далее: ${nextBusy.n}`,
     };
   }
-  return { kind: "free", label: "Свободна до конца дня", sub: busy.length ? "После окончания пар" : "Сегодня по расписанию пар нет" };
+  return { kind: "free", label: "Свободна до конца дня", sub: busy.length ? "После окончания пар" : "По расписанию пар нет" };
 }
 
 function openRoomDetailSheet(room) {
@@ -1894,7 +2047,9 @@ function renderFreeRoomsMode(main, modeSeg) {
 
   const data = state.roomsCache[key] || (state.roomsData?.day === targetDay && state.roomsData?.week === targetWeek ? state.roomsData : null);
   const allRooms = data?.rooms || [];
-  const buildings = Array.from(new Set(allRooms.map((r) => r.building).filter((b) => b > 0))).sort((a, b) => a - b);
+  let buildings = Array.from(new Set(allRooms.map((r) => r.building).filter((b) => b > 0))).sort((a, b) => a - b);
+  if (buildings.length) state.roomsLastBuildings = buildings;
+  else if (state.roomsLastBuildings) buildings = state.roomsLastBuildings;
 
   const slotChips = `
     <div class="year-chips">
@@ -1958,7 +2113,7 @@ function renderFreeRoomsMode(main, modeSeg) {
 
     if (state.loading.rooms && !allRooms.length) {
       if (cntEl) cntEl.textContent = "Загружаем расписание аудиторий...";
-      listEl.innerHTML = `<div class="card center muted">Анализируем 405 аудиторий...</div>`;
+      listEl.innerHTML = `<div class="card center muted">Анализируем аудитории...</div>`;
       return;
     }
 
@@ -2241,8 +2396,8 @@ function renderSchedule(main) {
       <div class="week-nav">
         <button class="icon-btn" id="wk-prev" type="button" aria-label="Предыдущая неделя">‹</button>
         <div class="week-nav-center">
-          <div class="week-nav-title">Неделя ${wm.weekNumber} • ${wm.parity}-я (${wm.parity === "1" ? "нечёт" : "чёт"})</div>
-          <div class="week-nav-sub">${esc(wm.rangeText)}</div>
+          <div class="week-nav-title">${state.scheduleShowAllWeeks ? "Обе недели (1-я и 2-я)" : `Неделя ${wm.weekNumber} • ${wm.parity}-я (${wm.parity === "1" ? "нечёт" : "чёт"})`}</div>
+          <div class="week-nav-sub">${state.scheduleShowAllWeeks ? "Показаны занятия обеих недель" : esc(wm.rangeText)}</div>
         </div>
         ${state.scheduleWeekOffset !== 0 ? `<button class="btn btn-soft btn-sm" id="wk-today" type="button">Сегодня</button>` : ""}
         <button class="btn ${state.scheduleShowAllWeeks ? "btn-primary" : "btn-soft"} btn-sm" id="wk-all" type="button">Все</button>
@@ -2342,8 +2497,8 @@ function renderSchedule(main) {
     <div class="week-nav">
       <button class="icon-btn" id="wk-prev" type="button" aria-label="Предыдущая неделя">‹</button>
       <div class="week-nav-center">
-        <div class="week-nav-title">Неделя ${wm.weekNumber} • ${wm.parity}-я (${wm.parity === "1" ? "нечёт" : "чёт"})</div>
-        <div class="week-nav-sub">${esc(wm.rangeText)}</div>
+        <div class="week-nav-title">${state.scheduleShowAllWeeks ? "Обе недели (1-я и 2-я)" : `Неделя ${wm.weekNumber} • ${wm.parity}-я (${wm.parity === "1" ? "нечёт" : "чёт"})`}</div>
+        <div class="week-nav-sub">${state.scheduleShowAllWeeks ? "Показаны занятия обеих недель" : esc(wm.rangeText)}</div>
       </div>
       ${state.scheduleWeekOffset !== 0 ? `<button class="btn btn-soft btn-sm" id="wk-today" type="button">Сегодня</button>` : ""}
       <button class="btn ${state.scheduleShowAllWeeks ? "btn-primary" : "btn-soft"} btn-sm" id="wk-all" type="button">Все</button>
@@ -2424,6 +2579,10 @@ function renderSchedule(main) {
 }
 
 function renderStats(main) {
+  if (state.authPending) {
+    main.innerHTML = `<div class="card center muted" style="padding:28px 16px;">Загрузка…</div>`;
+    return;
+  }
   if (!state.user) {
     main.innerHTML = `
       <div class="card center" style="padding:28px 16px;">
@@ -2437,8 +2596,13 @@ function renderStats(main) {
     return;
   }
 
-  if (!state.studentStats.length && !state.loading.stats && !state.errors.stats) {
+  if (!state.statsLoaded && !state.loading.stats && !state.errors.stats) {
     loadStats();
+    return; // loadStats() already re-rendered with the loading state
+  }
+  if (!state.statsLoaded && state.loading.stats) {
+    main.innerHTML = `<div class="card center muted" style="padding:28px 16px;">Загружаем статистику…</div>`;
+    return;
   }
 
   const scopeSeg = isPermanentLeader()
@@ -2874,6 +3038,7 @@ async function openGradebookSheet() {
         draw();
       };
     });
+    attachChipFades(body);
   }
   draw();
 }
@@ -3351,7 +3516,7 @@ async function openDialogSheet(userId, titleFallback = "Диалог") {
               return `
                 <div class="chat-row ${isMe ? "me" : "them"}">
                   <div class="chat-bubble">
-                    ${text ? `<div>${esc(text)}</div>` : ""}
+                    ${text ? `<div class="chat-text">${esc(text)}</div>` : ""}
                     ${files
                       .map((f) => {
                         const href = safeLkUrl(f.url);
@@ -3570,7 +3735,226 @@ async function openAnnouncementsSheet(forceRefresh = false) {
   draw();
 }
 
+const MED_TYPES = {
+  1: { short: "ФЛГ", full: "Флюорографическое обследование (ФЛГ)" },
+  2: { short: "КТ", full: "Компьютерная томография (КТ)" },
+  3: { short: "Рентген", full: "Рентген" },
+};
+
+const MED_STATUSES = {
+  1: { label: "На рассмотрении", pill: "pill-blue", color: "var(--blue)" },
+  2: { label: "Подтверждено", pill: "pill-green", color: "var(--green)" },
+  3: { label: "Отклонено", pill: "pill-red", color: "var(--red)" },
+  4: { label: "Истекает срок", pill: "pill-orange", color: "var(--orange)" },
+  5: { label: "Просрочено", pill: "pill-red", color: "var(--red)" },
+};
+
+const MED_REJECT_REASONS = {
+  1: "Не читается текст",
+  2: "На документе не видна/отсутствует печать",
+  3: "Отсутствует название медучреждения",
+  4: "Требуется явка во врачебный здравпункт",
+  5: "Иное",
+};
+
+function medicalTileSummary() {
+  if (!state.lkMedical) {
+    return {
+      val: state.loading.lk ? "..." : "Открыть",
+      sub: "ФЛГ и справки здравпункта",
+      color: "",
+    };
+  }
+  const active = state.lkMedical.active || [];
+  const doc = active.find((d) => d.dict_medical_document_type_id === 1) || active[0];
+  if (doc) {
+    const st = MED_STATUSES[doc.dict_medical_document_status_id] || { label: "Действует", color: "var(--green)" };
+    const tName = MED_TYPES[doc.dict_medical_document_type_id]?.short || "Документ";
+    const expStr = formatShortDateRu(doc.expiration_date);
+    const daysLeft = daysUntilDate(doc.expiration_date);
+    const leftTxt = daysLeft === null ? "" : daysLeft >= 0 ? ` • ост. ${daysLeft} дн.` : " • истёк";
+    const col = daysLeft !== null && daysLeft < 0 ? "var(--red)" : daysLeft !== null && daysLeft <= 30 ? "var(--orange)" : st.color;
+    return {
+      val: `до ${expStr}`,
+      sub: `${tName} • ${st.label}${leftTxt}`,
+      color: col,
+    };
+  }
+  const ex = state.lkMedical.exemption;
+  if (ex && ex.endda) {
+    return {
+      val: "Медотвод",
+      sub: `ФЛГ до ${formatShortDateRu(ex.endda)}`,
+      color: "var(--orange)",
+    };
+  }
+  return {
+    val: "Нет данных",
+    sub: "Действующей ФЛГ нет",
+    color: "var(--orange)",
+  };
+}
+
+async function openMedicalSheet() {
+  openSheet("Здравпункт ЛЭТИ", (body) => {
+    body.innerHTML = `<div class="center muted" style="padding:24px;">Загружаем документы...</div>`;
+  });
+  try {
+    state.lkMedical = await apiFetch("/api/lk/medical");
+    render();
+  } catch (e) {
+    if (!state.lkMedical) {
+      document.getElementById("sheet-body").innerHTML = `<div class="error-box">${esc(e.message)}</div>`;
+      return;
+    }
+  }
+  const med = state.lkMedical || { active: [], entries: [], exemption: null };
+  const active = med.active || [];
+  const entries = med.entries || [];
+  const ex = med.exemption;
+  const body = document.getElementById("sheet-body");
+
+  body.innerHTML = `
+    <div class="sheet-scroll-list">
+      ${
+        ex && ex.endda
+          ? `<div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                <b>Медотвод от ФЛГ</b>
+                <span class="pill pill-orange">до ${esc(formatShortDateRu(ex.endda))}</span>
+              </div>
+              <div class="small muted" style="margin-top:4px;">Медицинский отвод от флюорографического обследования.</div>
+            </div>`
+          : ""
+      }
+      <div class="small muted" style="font-weight:700;">Действующие документы</div>
+      ${
+        active.length
+          ? active
+              .map((d) => {
+                const typeInfo = MED_TYPES[d.dict_medical_document_type_id] || { full: "Медицинский документ" };
+                const st = MED_STATUSES[d.dict_medical_document_status_id] || { label: "Статус неизвестен", pill: "pill-gray" };
+                const exp = formatShortDateRu(d.expiration_date);
+                const daysLeft = daysUntilDate(d.expiration_date);
+                const leftTxt =
+                  daysLeft === null
+                    ? ""
+                    : daysLeft > 0
+                    ? `Осталось ${daysLeft} дн.`
+                    : daysLeft === 0
+                    ? "Истекает сегодня"
+                    : `Просрочен на ${Math.abs(daysLeft)} дн.`;
+                return `
+                  <div class="card">
+                    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+                      <div style="min-width:0;">
+                        <div style="font-weight:700;font-size:14px;">${esc(typeInfo.full)}</div>
+                        <div class="small muted" style="margin-top:3px;">Действует до <b>${esc(exp)}</b>${leftTxt ? ` • ${esc(leftTxt)}` : ""}</div>
+                      </div>
+                      <span class="pill ${st.pill}" style="flex-shrink:0;">${esc(st.label)}</span>
+                    </div>
+                  </div>
+                `;
+              })
+              .join("")
+          : `<div class="card center muted">Действующих справок ФЛГ / КТ пока нет</div>`
+      }
+      ${
+        entries.length
+          ? `<div class="small muted" style="font-weight:700;margin-top:4px;">Мои заявки</div>
+             <div class="card" style="padding:4px 12px;">
+               ${entries
+                 .map((e) => {
+                   const typeInfo = MED_TYPES[e.dict_medical_document_type_id] || { full: "Документ" };
+                   const st = MED_STATUSES[e.dict_medical_document_status_id] || { label: "Статус неизвестен", pill: "pill-gray" };
+                   const reason = e.dict_medical_document_reject_reason_id
+                     ? MED_REJECT_REASONS[e.dict_medical_document_reject_reason_id] || ""
+                     : "";
+                   return `
+                     <div class="list-item" style="flex-direction:column;align-items:stretch;gap:4px;">
+                       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                         <b style="font-size:13px;">${esc(typeInfo.full)}</b>
+                         <span class="pill ${st.pill}">${esc(st.label)}</span>
+                       </div>
+                       ${e.checkup_date ? `<div class="small muted">Дата подачи / обследования: ${esc(formatShortDateRu(e.checkup_date))}</div>` : ""}
+                       ${reason ? `<div class="small" style="color:var(--red);">Причина: ${esc(reason)}</div>` : ""}
+                       ${e.comment ? `<div class="small muted">Комментарий: ${esc(e.comment)}</div>` : ""}
+                     </div>
+                   `;
+                 })
+                 .join("")}
+             </div>`
+          : ""
+      }
+      <a class="btn btn-primary btn-full" href="https://lk.etu.ru/med/" target="_blank" rel="noopener" style="text-decoration:none;">Открыть Здравпункт (lk.etu.ru/med) ↗</a>
+    </div>
+  `;
+}
+
+function nativeSettingsHtml() {
+  if (!isNativeApp()) return "";
+  const ns = state.nativeSettings || {
+    lessonReminders: false,
+    leadMinutes: 10,
+    lkAlerts: false,
+    permission: "unknown",
+  };
+  const leads = [5, 10, 15, 20, 30];
+  return `
+    <div class="section-label">Уведомления и виджет</div>
+    <div class="card" style="padding:4px 14px;">
+      <label class="list-item" style="cursor:pointer;">
+        <div>
+          <div>Напоминания о парах</div>
+          <div class="small muted">Локально перед началом занятия</div>
+        </div>
+        <input type="checkbox" id="ns-reminders" ${ns.lessonReminders ? "checked" : ""} style="width:20px;height:20px;accent-color:var(--blue);" />
+      </label>
+      ${
+        ns.lessonReminders
+          ? `<div class="list-item">
+              <span>Напомнить заранее</span>
+              <select class="select" id="ns-lead" style="width:auto;padding:6px 10px;font-size:13px;">
+                ${leads
+                  .map(
+                    (m) => `<option value="${m}" ${Number(ns.leadMinutes) === m ? "selected" : ""}>за ${m} мин</option>`
+                  )
+                  .join("")}
+              </select>
+            </div>`
+          : ""
+      }
+      <label class="list-item" style="cursor:pointer;">
+        <div>
+          <div>Уведомления из ЛК</div>
+          <div class="small muted">${state.native?.platform === "ios" ? "Фоновая проверка новых сообщений (best-effort)" : "Фоновая проверка новых сообщений"}</div>
+        </div>
+        <input type="checkbox" id="ns-lk-alerts" ${ns.lkAlerts ? "checked" : ""} style="width:20px;height:20px;accent-color:var(--blue);" />
+      </label>
+      ${
+        ns.permission === "denied"
+          ? `<div class="list-item" style="color:var(--orange);font-size:12px;">
+              <span>Разрешение на уведомления отключено в настройках системы</span>
+            </div>`
+          : ""
+      }
+      <div class="list-item" id="ns-test" style="cursor:pointer;">
+        <span style="color:var(--blue);">Проверить уведомление</span>
+        <span class="muted">›</span>
+      </div>
+      <div class="list-item" id="ns-sync-widget" style="cursor:pointer;">
+        <span style="color:var(--blue);">Обновить виджет расписания</span>
+        <span class="muted">↻</span>
+      </div>
+    </div>
+  `;
+}
+
 function renderProfile(main) {
+  if (state.authPending) {
+    main.innerHTML = `<div class="card center muted" style="padding:28px 16px;">Загрузка…</div>`;
+    return;
+  }
   const isStandalone =
     isNativeApp() || window.navigator.standalone === true || window.matchMedia("(display-mode: standalone)").matches;
 
@@ -3667,7 +4051,7 @@ function renderProfile(main) {
             </div>
             <div class="lk-tile-sub">Рассылки и файлы</div>
           </button>
-          <button class="lk-tile" id="lk-tile-notif" type="button" ${!schList.length ? `style="grid-column:1 / -1;"` : ""}>
+          <button class="lk-tile" id="lk-tile-notif" type="button">
             <div class="lk-tile-head"><span>🔔 Уведомления</span><span>›</span></div>
             <div class="lk-tile-val" style="${notifUnread > 0 ? "color:var(--blue);" : ""}">
               ${state.lkNotifications ? (notifUnread > 0 ? `${notifUnread} новых` : notifList.length) : state.loading.lk ? "..." : "—"}
@@ -3676,9 +4060,19 @@ function renderProfile(main) {
               ${state.lkNotifications ? (notifUnread > 0 ? `Всего сообщений: ${notifList.length}` : notifList.length ? "Все прочитаны" : "Новых сообщений нет") : "Оповещения из ЛК ЛЭТИ"}
             </div>
           </button>
+          ${(() => {
+            const ms = medicalTileSummary();
+            return `
+              <button class="lk-tile" id="lk-tile-med" type="button">
+                <div class="lk-tile-head"><span>🩺 Здравпункт</span><span>›</span></div>
+                <div class="lk-tile-val" style="${ms.color ? `color:${ms.color};` : ""}">${esc(ms.val)}</div>
+                <div class="lk-tile-sub">${esc(ms.sub)}</div>
+              </button>
+            `;
+          })()}
           ${
             schList.length
-              ? `<button class="lk-tile" id="lk-tile-sch" type="button">
+              ? `<button class="lk-tile" id="lk-tile-sch" type="button" style="grid-column:1 / -1;">
                   <div class="lk-tile-head"><span>💳 Стипендия</span><span>›</span></div>
                   <div class="lk-tile-val" style="color:var(--green);">${esc(schList[0].sum ?? 0)} ₽</div>
                   <div class="lk-tile-sub">${esc(schList[0].title || schList[0].name || "Назначенная выплата")}</div>
@@ -3742,6 +4136,7 @@ function renderProfile(main) {
     ${lkHtml}
     ${installCard}
     ${pacsHtml}
+    ${nativeSettingsHtml()}
     <div class="section-label">Настройки</div>
     <div class="card" style="padding:4px 14px;">
       <div class="list-item" id="pr-grp" style="cursor:pointer;">
@@ -3762,6 +4157,13 @@ function renderProfile(main) {
     </div>
     <div class="section-label">Порталы ЛЭТИ</div>
     <div class="card" style="padding:4px 14px;">
+      ${
+        state.user && state.lkConnected
+          ? state.lkMaxLink?.url
+            ? `<a class="list-item" href="${esc(state.lkMaxLink.url)}" target="_blank" rel="noopener" style="text-decoration:none;color:var(--blue);">Чат группы${state.lkMaxLink.groupName ? ` ${esc(state.lkMaxLink.groupName)}` : ""} в MAX ↗</a>`
+            : `<div class="list-item" id="pr-max" style="cursor:pointer;color:var(--blue);"><span>Чат группы в MAX</span><span>↗</span></div>`
+          : ""
+      }
       <a class="list-item" href="https://lk.etu.ru/student" target="_blank" rel="noopener" style="text-decoration:none;color:var(--blue);">Личный кабинет (lk.etu.ru) ↗</a>
       <a class="list-item" href="https://digital.etu.ru/attendance/student" target="_blank" rel="noopener" style="text-decoration:none;color:var(--blue);">ИС Посещаемость (digital.etu.ru) ↗</a>
     </div>
@@ -3775,7 +4177,72 @@ function renderProfile(main) {
   if (document.getElementById("lk-tile-msg")) document.getElementById("lk-tile-msg").onclick = () => openMessagesSheet();
   if (document.getElementById("lk-tile-ann")) document.getElementById("lk-tile-ann").onclick = () => openAnnouncementsSheet();
   if (document.getElementById("lk-tile-notif")) document.getElementById("lk-tile-notif").onclick = () => openNotificationsSheet();
+  if (document.getElementById("lk-tile-med")) document.getElementById("lk-tile-med").onclick = () => openMedicalSheet();
   if (document.getElementById("lk-tile-sch")) document.getElementById("lk-tile-sch").onclick = () => openScholarshipsSheet();
+  if (document.getElementById("pr-max")) {
+    document.getElementById("pr-max").onclick = async () => {
+      try {
+        const res = await apiFetch("/api/lk/max-link");
+        state.lkMaxLink = res;
+        if (res?.url) {
+          const a = document.createElement("a");
+          a.href = res.url;
+          a.target = "_blank";
+          a.rel = "noopener";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          render();
+        } else {
+          toast("Ссылка на чат группы в MAX не найдена в ЛК");
+        }
+      } catch (err) {
+        toast(err.message || "Не удалось получить ссылку MAX", "error");
+      }
+    };
+  }
+  async function saveNativePref(patch) {
+    const cur = state.nativeSettings || { lessonReminders: false, leadMinutes: 10, lkAlerts: false };
+    const next = { ...cur, ...patch };
+    state.nativeSettings = next;
+    render();
+    try {
+      const res = await apiFetch("/api/native/settings", { method: "POST", body: JSON.stringify(next) });
+      if (res?.permission && res.permission !== "requested") {
+        state.nativeSettings.permission = res.permission;
+      }
+      if (res?.permission === "denied" && (next.lessonReminders || next.lkAlerts)) {
+        toast("Разрешите уведомления в настройках телефона", "error");
+      }
+      await syncNativeSchedule();
+      render();
+    } catch (err) {
+      toast(err.message || "Ошибка сохранения настроек", "error");
+    }
+  }
+  if (document.getElementById("ns-reminders")) {
+    document.getElementById("ns-reminders").onchange = (e) => saveNativePref({ lessonReminders: e.target.checked });
+  }
+  if (document.getElementById("ns-lead")) {
+    document.getElementById("ns-lead").onchange = (e) => saveNativePref({ leadMinutes: Number(e.target.value) });
+  }
+  if (document.getElementById("ns-lk-alerts")) {
+    document.getElementById("ns-lk-alerts").onchange = (e) => saveNativePref({ lkAlerts: e.target.checked });
+  }
+  if (document.getElementById("ns-test")) {
+    document.getElementById("ns-test").onclick = async () => {
+      try {
+        const res = await apiFetch("/api/native/test-notification", { method: "POST", body: "{}" });
+        if (res?.ok) toast("Тестовое уведомление отправлено", "success");
+        else toast(res?.error || "Нет разрешения на уведомления", "error");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    };
+  }
+  if (document.getElementById("ns-sync-widget")) {
+    document.getElementById("ns-sync-widget").onclick = () => syncNativeSchedule(true);
+  }
   if (document.getElementById("pr-logout")) document.getElementById("pr-logout").onclick = () => logout();
   if (document.getElementById("pr-pacs-ref")) document.getElementById("pr-pacs-ref").onclick = () => loadPacs();
   if (document.getElementById("pr-pacs-more")) {
@@ -3792,6 +4259,21 @@ function renderProfile(main) {
       .forEach((k) => localStorage.removeItem(k));
     toast("Кэш очищен (личные заметки сохранены)");
   };
+}
+
+function isScrolledToTop(target) {
+  const panel = document.getElementById("sheet-panel");
+  let el = target instanceof Element ? target : null;
+  while (el && el !== panel) {
+    if (el.scrollHeight > el.clientHeight + 2) {
+      const oy = getComputedStyle(el).overflowY;
+      if (oy === "auto" || oy === "scroll") {
+        if (el.scrollTop > 1) return false;
+      }
+    }
+    el = el.parentElement;
+  }
+  return true;
 }
 
 function initSheetGestures() {
@@ -3817,10 +4299,7 @@ function initSheetGestures() {
     (e) => {
       if (e.touches.length !== 1) return;
       const onChrome = !!e.target.closest(".sheet-handle, .sheet-header");
-      const scrollList = panel.querySelector(".sheet-scroll-list");
-      const sheetBody = document.getElementById("sheet-body");
-      const activeScroll = scrollList || sheetBody;
-      const atTop = !activeScroll || activeScroll.scrollTop <= 1;
+      const atTop = isScrolledToTop(e.target);
 
       if (onChrome || atTop) {
         startY = e.touches[0].clientY;
@@ -3841,10 +4320,7 @@ function initSheetGestures() {
       if (!startY || e.touches.length !== 1) return;
       const dy = e.touches[0].clientY - startY;
       const onChrome = !!e.target.closest(".sheet-handle, .sheet-header");
-      const scrollList = panel.querySelector(".sheet-scroll-list");
-      const sheetBody = document.getElementById("sheet-body");
-      const activeScroll = scrollList || sheetBody;
-      const atTop = !activeScroll || activeScroll.scrollTop <= 1;
+      const atTop = isScrolledToTop(e.target);
 
       if (!dragging && dy > 8 && (onChrome || atTop)) {
         dragging = true;

@@ -1,4 +1,6 @@
 import Foundation
+import UserNotifications
+import WidgetKit
 
 private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(
@@ -31,6 +33,20 @@ actor EtuNativeBackend {
     private let groupStatsTTL: TimeInterval = 60
 
     private let noRedirectDelegate = NoRedirectDelegate()
+
+    private lazy var manualSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        return URLSession(configuration: cfg)
+    }()
+
+    private lazy var noRedirectSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        return URLSession(configuration: cfg, delegate: noRedirectDelegate, delegateQueue: nil)
+    }()
 
     private var attCookie: String? {
         get { KeychainStore.load(key: attCookieKey) }
@@ -123,6 +139,7 @@ actor EtuNativeBackend {
                 let (newAtt, newLk, userObj) = try await etuIdLogin(email: email, password: password)
                 attCookie = newAtt
                 lkCookie = newLk
+                EtuNotifications.resetLkBaseline()
                 return (200, stringify(["user": userObj, "lkConnected": newLk != nil]))
             }
 
@@ -150,7 +167,12 @@ actor EtuNativeBackend {
                 }
                 attCookie = nil
                 lkCookie = nil
+                EtuNotifications.resetLkBaseline()
                 return (200, #"{"ok":true}"#)
+            }
+
+            if path.hasPrefix("/api/native/") {
+                return await handleNative(method: m, path: path, bodyStr: bodyStr)
             }
 
             if path.hasPrefix("/api/lk/") {
@@ -425,6 +447,54 @@ actor EtuNativeBackend {
             return (200, try await lkRequest(path: "/api/profile/current", lkCookie: lk))
         }
 
+        if path == "/api/lk/max-link" {
+            let raw = try await lkRequest(path: "/api/profile/messenger-max-edu-group-link", lkCookie: lk)
+            let obj = parseDict(raw)
+            let groupName = obj["edu_group_name"] as? String
+            let url = extractFirstURL(raw)
+            var out: [String: Any] = ["url": url ?? NSNull()]
+            if let groupName, !groupName.isEmpty {
+                out["groupName"] = groupName
+            }
+            return (200, stringify(out))
+        }
+
+        if path == "/api/lk/medical" {
+            let profile = parseDict(try await lkRequest(path: "/api/profile/current", lkCookie: lk))
+            guard let uidAny = profile["id"] ?? (profile["user"] as? [String: Any])?["id"] else {
+                return (200, stringify(["active": [], "entries": [], "exemption": NSNull()]))
+            }
+            let uid = "\(uidAny)"
+            let encUid = uid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? uid
+            let activeRaw = try await lkRequest(path: "/api/medical-document/active/user/\(encUid)?page=1", lkCookie: lk)
+            let entriesRaw = try? await lkRequest(path: "/api/medical-document/user/\(encUid)?page=1", lkCookie: lk)
+
+            func extractItems(_ rawStr: String?) -> [[String: Any]] {
+                guard let rawStr else { return [] }
+                let obj = parseDict(rawStr)
+                let arr = (obj["data"] as? [[String: Any]]) ?? (parseArray(rawStr) as? [[String: Any]]) ?? []
+                return arr.filter { ($0["id"] as? Int) != -1 }
+            }
+
+            let active = extractItems(activeRaw)
+            let entries = extractItems(entriesRaw)
+            var exemption: Any = NSNull()
+            if let first = active.first {
+                if let st = first["student"] as? [String: Any],
+                   let ex = st["fluorography_medical_exemption"], !(ex is NSNull) {
+                    exemption = ex
+                } else if let wk = first["worker"] as? [String: Any],
+                          let ex = wk["fluorography_medical_exemption"], !(ex is NSNull) {
+                    exemption = ex
+                }
+            }
+            return (200, stringify([
+                "active": active,
+                "entries": entries,
+                "exemption": exemption
+            ]))
+        }
+
         if path == "/api/lk/gradebook" {
             let profile = parseDict(try await lkRequest(path: "/api/profile/current", lkCookie: lk))
             let educations = profile["educations"] as? [[String: Any]] ?? []
@@ -494,6 +564,245 @@ actor EtuNativeBackend {
         return (404, errJSON("Неизвестный маршрут LK"))
     }
 
+    // MARK: - Native Routes (settings, widget sync, notifications)
+
+    private func handleNative(method: String, path: String, bodyStr: String) async -> (Int, String) {
+        if path == "/api/native/info" && method == "GET" {
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+            return (200, stringify([
+                "platform": "ios",
+                "widget": true,
+                "notifications": true,
+                "version": version
+            ]))
+        }
+
+        if path == "/api/native/settings" && method == "GET" {
+            let s = NativeSettingsStore.load()
+            let permission = await EtuNotifications.permission()
+            return (200, stringify([
+                "lessonReminders": s.lessonReminders,
+                "leadMinutes": s.leadMinutes,
+                "lkAlerts": s.lkAlerts,
+                "permission": permission
+            ]))
+        }
+
+        if path == "/api/native/settings" && method == "POST" {
+            let body = parseDict(bodyStr)
+            let old = NativeSettingsStore.load()
+            var s = old
+            if let v = body["lessonReminders"] as? Bool { s.lessonReminders = v }
+            if let v = body["lkAlerts"] as? Bool { s.lkAlerts = v }
+            if let v = numberValue(body["leadMinutes"]) {
+                s.leadMinutes = NativeSettingsStore.clampLead(Int(v.rounded()))
+            }
+            NativeSettingsStore.save(s)
+
+            var granted: Bool
+            if s.lessonReminders || s.lkAlerts {
+                granted = await EtuNotifications.requestPermission()
+            } else {
+                granted = await EtuNotifications.permission() == "granted"
+            }
+
+            await ReminderScheduler.shared.reschedule()
+
+            if s.lkAlerts && !old.lkAlerts {
+                // Первый запуск только запоминает базу значений.
+                EtuNotifications.resetLkBaseline()
+            }
+            EtuNotifications.scheduleLkRefreshIfEnabled()
+            if s.lkAlerts && !old.lkAlerts {
+                _ = await checkLkAlerts()
+            }
+
+            return (200, stringify(["ok": true, "permission": granted ? "granted" : "denied"]))
+        }
+
+        if path == "/api/native/sync" && method == "POST" {
+            let body = parseDict(bodyStr)
+            guard let rawLessons = body["lessons"] as? [Any] else {
+                return (400, errJSON("Некорректные данные расписания"))
+            }
+            let group = (body["group"] as? String) ?? (body["group"] as? NSNumber)?.stringValue ?? ""
+
+            var lessons: [SharedLesson] = []
+            for item in rawLessons.prefix(2000) {
+                guard let d = item as? [String: Any],
+                      let s = numberValue(d["startMs"]),
+                      let e = numberValue(d["endMs"]),
+                      e > s else { continue }
+                let id = (d["id"] as? String) ?? (d["id"] as? NSNumber)?.stringValue ?? String(Int64(s))
+                lessons.append(SharedLesson(
+                    id: id,
+                    startMs: s,
+                    endMs: e,
+                    title: (d["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                    kind: (d["kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                    room: (d["room"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                    teacher: (d["teacher"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                ))
+            }
+            lessons.sort { $0.startMs < $1.startMs }
+
+            let schedule = SharedSchedule(
+                group: group,
+                updatedMs: Date().timeIntervalSince1970 * 1000.0,
+                lessons: lessons
+            )
+            guard SharedStore.save(schedule) else {
+                return (500, errJSON("Не удалось сохранить расписание"))
+            }
+            WidgetCenter.shared.reloadAllTimelines()
+            await ReminderScheduler.shared.reschedule()
+            return (200, stringify(["ok": true, "count": lessons.count]))
+        }
+
+        if path == "/api/native/test-notification" && method == "POST" {
+            var perm = await EtuNotifications.permission()
+            if perm == "unknown" {
+                _ = await EtuNotifications.requestPermission()
+                perm = await EtuNotifications.permission()
+            }
+            guard perm == "granted" else {
+                return (200, stringify(["ok": false, "error": "Уведомления запрещены в настройках iOS"]))
+            }
+            let posted = await EtuNotifications.post(
+                id: "etu.test",
+                title: "ЛЭТИ Пульс",
+                body: "ЛЭТИ Пульс — уведомления работают",
+                delay: 2
+            )
+            if posted { return (200, #"{"ok":true}"#) }
+            return (200, stringify(["ok": false, "error": "Не удалось запланировать уведомление"]))
+        }
+
+        return (404, errJSON("Неизвестный маршрут"))
+    }
+
+    /// Фоновая проверка ЛК (BGAppRefreshTask): сравнивает счётчики с сохранёнными и показывает локальные уведомления.
+    /// Первый запуск (нет сохранённой базы) только запоминает значения. Ошибки и 401 пропускаются молча.
+    func checkLkAlerts() async -> Bool {
+        guard NativeSettingsStore.load().lkAlerts,
+              let lk = lkCookie, !lk.isEmpty else { return false }
+
+        guard let countersRaw = try? await lkRequest(path: "/api/profile/menu_counters", lkCookie: lk) else {
+            return false
+        }
+        let counters = parseDict(countersRaw)
+        let msgs = intValue((counters["messages_to"] as? [String: Any])?["count"])
+        let anns = intValue((counters["announcements"] as? [String: Any])?["count"])
+
+        var notifUnread: Int?
+        if let notifRaw = try? await lkRequest(path: "/api/profile/notifications", lkCookie: lk) {
+            let trimmed = notifRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let items: [Any]
+            if trimmed.hasPrefix("[") {
+                items = parseArray(trimmed)
+            } else {
+                let obj = parseDict(trimmed)
+                items = (obj["notifications"] as? [Any]) ?? (obj["data"] as? [Any]) ?? []
+            }
+            var unread = 0
+            for item in items {
+                guard let dict = item as? [String: Any] else { continue }
+                let ra = dict["read_at"]
+                if ra == nil || ra is NSNull || ((ra as? String)?.isEmpty == true) {
+                    unread += 1
+                }
+            }
+            notifUnread = unread
+        }
+
+        if Task.isCancelled { return false }
+
+        let msgsGrew = counterGrew(key: EtuNotifications.lkMessagesKey, value: msgs)
+        let annsGrew = counterGrew(key: EtuNotifications.lkAnnouncementsKey, value: anns)
+        let notifsGrew = counterGrew(key: EtuNotifications.lkNotificationsKey, value: notifUnread)
+
+        if msgsGrew, let msgs {
+            _ = await EtuNotifications.post(
+                id: "etu.lk.messages",
+                title: "Новое сообщение в ЛК",
+                body: "Непрочитанных сообщений: \(msgs)",
+                delay: nil
+            )
+        }
+        if annsGrew, let anns {
+            _ = await EtuNotifications.post(
+                id: "etu.lk.announcements",
+                title: "Новое объявление",
+                body: "Непрочитанных объявлений: \(anns)",
+                delay: nil
+            )
+        }
+        if notifsGrew, let notifUnread {
+            _ = await EtuNotifications.post(
+                id: "etu.lk.notifications",
+                title: "Новое уведомление ЛК",
+                body: "Непрочитанных уведомлений: \(notifUnread)",
+                delay: nil
+            )
+        }
+        return true
+    }
+
+    /// Сохраняет новое значение; true, если значение выросло относительно ранее сохранённой базы.
+    private func counterGrew(key: String, value: Int?) -> Bool {
+        guard let value else { return false }
+        let d = UserDefaults.standard
+        let hadBase = d.object(forKey: key) != nil
+        let old = d.integer(forKey: key)
+        d.set(value, forKey: key)
+        return hadBase && value > old
+    }
+
+    private func intValue(_ any: Any?) -> Int? {
+        if let n = any as? NSNumber { return n.intValue }
+        if let s = any as? String { return Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return nil
+    }
+
+    private func numberValue(_ any: Any?) -> Double? {
+        if let n = any as? NSNumber { return n.doubleValue }
+        if let s = any as? String { return Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return nil
+    }
+
+    /// Первая строка, начинающаяся с http, найденная рекурсивно в JSON (или сам ответ, если это строка/голый URL).
+    private func extractFirstURL(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return nil }
+        if trimmed.lowercased().hasPrefix("http") && !trimmed.contains("\n") && !trimmed.hasPrefix("{") && !trimmed.hasPrefix("[") {
+            return trimmed
+        }
+        guard let data = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+            return nil
+        }
+        return findURL(in: obj)
+    }
+
+    private func findURL(in value: Any) -> String? {
+        if let s = value as? String {
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.lowercased().hasPrefix("http") ? t : nil
+        }
+        if let dict = value as? [String: Any] {
+            for key in dict.keys.sorted() {
+                if let found = dict[key].flatMap({ findURL(in: $0) }) { return found }
+            }
+            return nil
+        }
+        if let arr = value as? [Any] {
+            for item in arr {
+                if let found = findURL(in: item) { return found }
+            }
+        }
+        return nil
+    }
+
     // MARK: - Hint Enrichment
 
     private func enrichLeaderStudents(cookie: String, lessonId: String, groupId: String?) async throws -> String {
@@ -560,38 +869,35 @@ actor EtuNativeBackend {
     // MARK: - ETU ID OAuth2 + LK SSO
 
     private func etuIdLogin(email: String, password: String) async throws -> (String, String?, Any) {
-        let noRedirConfig = URLSessionConfiguration.ephemeral
-        noRedirConfig.httpShouldSetCookies = false
-        let noRedirSession = URLSession(configuration: noRedirConfig, delegate: noRedirectDelegate, delegateQueue: nil)
-
         // 1. Start OAuth on digital.etu.ru
         let startRes = try await performHTTP(
-            session: noRedirSession,
+            session: noRedirectSession,
             method: "GET",
             urlString: "\(attendanceBase)/auth/etuid"
         )
         guard let authorizeLocation = startRes.location,
-              let initCookie = extractCookieValue(headers: startRes.setCookies, name: "connect.digital-attendance") else {
+              let initCookie = cookieValue(from: startRes.cookies, name: "connect.digital-attendance") else {
             throw BackendError.upstream("Не удалось начать авторизацию через ETU ID.")
         }
         var attSession = initCookie
         let oauthQuery = URLComponents(string: authorizeLocation)?.percentEncodedQuery ?? ""
 
-        // 2. Initialize CSRF + session on api.id.etu.ru
-        let idStorage = HTTPCookieStorage()
-        let idConfig = URLSessionConfiguration.ephemeral
-        idConfig.httpCookieStorage = idStorage
-        idConfig.httpShouldSetCookies = true
-        let idSession = URLSession(configuration: idConfig)
-
-        let idHeaders = [
+        // 2. Initialize CSRF + session on api.id.etu.ru with explicit cookie jar
+        var idCookies: [String: String] = [:]
+        let baseIdHeaders = [
             "Accept": "application/json",
             "Origin": "https://id.etu.ru",
             "Referer": "https://id.etu.ru/",
             "X-App-Locale": "ru"
         ]
 
-        let initRes = try await performHTTP(session: idSession, method: "GET", urlString: "\(idBase)/initialize", headers: idHeaders)
+        let initRes = try await performHTTP(
+            session: manualSession,
+            method: "GET",
+            urlString: "\(idBase)/initialize",
+            headers: idHeaders(baseIdHeaders, jar: idCookies)
+        )
+        updateCookieJar(&idCookies, from: initRes.cookies)
         var csrfToken = parseDict(initRes.body)["token"] as? String ?? ""
         if csrfToken.isEmpty {
             throw BackendError.upstream("Не удалось получить CSRF-токен ETU ID.")
@@ -605,28 +911,36 @@ actor EtuNativeBackend {
             "_token": csrfToken
         ])
         let loginRes = try await performHTTP(
-            session: idSession,
+            session: manualSession,
             method: "POST",
             urlString: "\(idBase)/auth/login",
-            headers: idHeaders.merging(["Content-Type": "application/json"]) { _, new in new },
+            headers: idHeaders(baseIdHeaders, jar: idCookies, isPost: true, csrfFallback: csrfToken),
             body: loginPayload
         )
+        updateCookieJar(&idCookies, from: loginRes.cookies)
         if !(200..<300).contains(loginRes.status) {
             throw BackendError.unauthorized(parseLaravelError(loginRes.body))
         }
 
         // Refresh CSRF token
-        if let refRes = try? await performHTTP(session: idSession, method: "GET", urlString: "\(idBase)/initialize", headers: idHeaders),
-           let newTok = parseDict(refRes.body)["token"] as? String, !newTok.isEmpty {
-            csrfToken = newTok
+        if let refRes = try? await performHTTP(
+            session: manualSession,
+            method: "GET",
+            urlString: "\(idBase)/initialize",
+            headers: idHeaders(baseIdHeaders, jar: idCookies)
+        ) {
+            updateCookieJar(&idCookies, from: refRes.cookies)
+            if let newTok = parseDict(refRes.body)["token"] as? String, !newTok.isEmpty {
+                csrfToken = newTok
+            }
         }
 
         // 4. OAuth authorize on api.id.etu.ru/portal
         guard let cbUrl = try await resolveOAuthCallback(
             oauthQuery: oauthQuery,
-            idSession: idSession,
-            idHeaders: idHeaders,
-            csrfToken: csrfToken
+            idCookies: &idCookies,
+            baseHeaders: baseIdHeaders,
+            csrfToken: &csrfToken
         ) else {
             throw BackendError.upstream("ETU ID не вернул ссылку перенаправления.")
         }
@@ -635,7 +949,7 @@ actor EtuNativeBackend {
         var curURL = cbUrl
         for _ in 0..<5 {
             let cbRes = try await performHTTP(
-                session: noRedirSession,
+                session: noRedirectSession,
                 method: "GET",
                 urlString: curURL,
                 headers: [
@@ -643,7 +957,7 @@ actor EtuNativeBackend {
                     "Accept": "text/html,application/json"
                 ]
             )
-            if let nc = extractCookieValue(headers: cbRes.setCookies, name: "connect.digital-attendance") {
+            if let nc = cookieValue(from: cbRes.cookies, name: "connect.digital-attendance") {
                 attSession = nc
             }
             if (300..<400).contains(cbRes.status), let loc = cbRes.location,
@@ -662,22 +976,45 @@ actor EtuNativeBackend {
         }
 
         // 7. Non-fatal LK SSO
-        let lkSess = try? await lkEtuIdSso(idSession: idSession, idHeaders: idHeaders, csrfToken: csrfToken)
+        let lkSess = try? await lkEtuIdSso(idCookies: &idCookies, baseHeaders: baseIdHeaders, csrfToken: &csrfToken)
         return (attSession, lkSess, userObj)
+    }
+
+    private func idHeaders(
+        _ base: [String: String],
+        jar: [String: String],
+        isPost: Bool = false,
+        csrfFallback: String? = nil
+    ) -> [String: String] {
+        var headers = base
+        let cHdr = cookieHeader(jar)
+        if !cHdr.isEmpty {
+            headers["Cookie"] = cHdr
+        }
+        if isPost {
+            headers["Content-Type"] = "application/json"
+            if let xsrf = jar["XSRF-TOKEN"], !xsrf.isEmpty {
+                headers["X-XSRF-TOKEN"] = xsrf.removingPercentEncoding ?? xsrf
+            } else if let csrfFallback, !csrfFallback.isEmpty {
+                headers["X-CSRF-TOKEN"] = csrfFallback
+            }
+        }
+        return headers
     }
 
     private func resolveOAuthCallback(
         oauthQuery: String,
-        idSession: URLSession,
-        idHeaders: [String: String],
-        csrfToken: String
+        idCookies: inout [String: String],
+        baseHeaders: [String: String],
+        csrfToken: inout String
     ) async throws -> String? {
         let getRes = try await performHTTP(
-            session: idSession,
+            session: manualSession,
             method: "GET",
             urlString: "\(idPortalBase)/oauth/authorize?\(oauthQuery)",
-            headers: idHeaders
+            headers: idHeaders(baseHeaders, jar: idCookies)
         )
+        updateCookieJar(&idCookies, from: getRes.cookies)
         if !(200..<300).contains(getRes.status) {
             throw BackendError.upstream("Ошибка OAuth ETU ID (\(getRes.status))")
         }
@@ -698,48 +1035,53 @@ actor EtuNativeBackend {
             "_token": csrfToken
         ])
         let postRes = try await performHTTP(
-            session: idSession,
+            session: manualSession,
             method: "POST",
             urlString: "\(idPortalBase)/oauth/authorize",
-            headers: idHeaders.merging(["Content-Type": "application/json"]) { _, new in new },
+            headers: idHeaders(baseHeaders, jar: idCookies, isPost: true, csrfFallback: csrfToken),
             body: approvePayload
         )
+        updateCookieJar(&idCookies, from: postRes.cookies)
+        if !(200..<300).contains(postRes.status) {
+            throw BackendError.upstream("Ошибка подтверждения OAuth ETU ID (\(postRes.status)): \(String(postRes.body.prefix(120)))")
+        }
         return parseDict(postRes.body)["redirect"] as? String
     }
 
     private func lkEtuIdSso(
-        idSession: URLSession,
-        idHeaders: [String: String],
-        csrfToken: String
+        idCookies: inout [String: String],
+        baseHeaders: [String: String],
+        csrfToken: inout String
     ) async throws -> String? {
-        let lkStorage = HTTPCookieStorage()
-        let lkConfig = URLSessionConfiguration.ephemeral
-        lkConfig.httpCookieStorage = lkStorage
-        lkConfig.httpShouldSetCookies = true
-        let lkNoRedir = URLSession(configuration: lkConfig, delegate: noRedirectDelegate, delegateQueue: nil)
+        var lkCookies: [String: String] = [:]
 
         let initRes = try await performHTTP(
-            session: lkNoRedir,
+            session: noRedirectSession,
             method: "GET",
             urlString: "\(lkBase)/etuid/auth/initialize?force=1"
         )
+        updateCookieJar(&lkCookies, from: initRes.cookies)
         guard let authLoc = initRes.location else { return nil }
         let lkQuery = URLComponents(string: authLoc)?.percentEncodedQuery ?? ""
         guard let cbUrl = try await resolveOAuthCallback(
             oauthQuery: lkQuery,
-            idSession: idSession,
-            idHeaders: idHeaders,
-            csrfToken: csrfToken
+            idCookies: &idCookies,
+            baseHeaders: baseHeaders,
+            csrfToken: &csrfToken
         ) else { return nil }
 
         var curURL = cbUrl
         for _ in 0..<6 {
+            var hdrs = ["Accept": "text/html,application/json"]
+            let cHdr = cookieHeader(lkCookies)
+            if !cHdr.isEmpty { hdrs["Cookie"] = cHdr }
             let res = try await performHTTP(
-                session: lkNoRedir,
+                session: noRedirectSession,
                 method: "GET",
                 urlString: curURL,
-                headers: ["Accept": "text/html,application/json"]
+                headers: hdrs
             )
+            updateCookieJar(&lkCookies, from: res.cookies)
             if (300..<400).contains(res.status), let loc = res.location,
                let base = URL(string: curURL), let next = URL(string: loc, relativeTo: base)?.absoluteURL,
                next.host == "lk.etu.ru" {
@@ -749,8 +1091,7 @@ actor EtuNativeBackend {
             break
         }
 
-        let lkSess = lkStorage.cookies?.last(where: { $0.name == "lk_etu_ru_session" && !$0.value.isEmpty })?.value
-        guard let lkSess else { return nil }
+        guard let lkSess = lkCookies["lk_etu_ru_session"], !lkSess.isEmpty else { return nil }
         _ = try await lkRequest(path: "/api/profile/current", lkCookie: lkSess)
         return lkSess
     }
@@ -762,7 +1103,7 @@ actor EtuNativeBackend {
             return entry.body
         }
         let res = try await performHTTP(
-            session: .shared,
+            session: manualSession,
             method: "GET",
             urlString: url,
             headers: ["Accept": "application/json"]
@@ -781,7 +1122,7 @@ actor EtuNativeBackend {
         ]
         if body != nil { headers["Content-Type"] = "application/json" }
         let res = try await performHTTP(
-            session: .shared,
+            session: manualSession,
             method: method,
             urlString: "\(attendanceBase)\(path)",
             headers: headers,
@@ -803,7 +1144,7 @@ actor EtuNativeBackend {
             "Cookie": "lk_etu_ru_session=\(lkCookie)"
         ]
         let res = try await performHTTP(
-            session: .shared,
+            session: manualSession,
             method: "GET",
             urlString: "\(lkBase)\(path)",
             headers: headers
@@ -926,7 +1267,7 @@ actor EtuNativeBackend {
 
     private func lkCsrfHeaders(lkCookie: String) async throws -> [String: String] {
         let preRes = try await performHTTP(
-            session: .shared,
+            session: manualSession,
             method: "GET",
             urlString: "\(lkBase)/api/profile/menu_counters",
             headers: [
@@ -938,8 +1279,9 @@ actor EtuNativeBackend {
         if preRes.status == 401 || preRes.status == 403 {
             throw BackendError.unauthorized("Сессия ЛК ЛЭТИ истекла — перезайдите через ETU ID.")
         }
-        let xsrfRaw = extractCookieValue(headers: preRes.setCookies, name: "XSRF-TOKEN")
-        var cookieStr = "lk_etu_ru_session=\(lkCookie)"
+        let actualSession = cookieValue(from: preRes.cookies, name: "lk_etu_ru_session") ?? lkCookie
+        let xsrfRaw = cookieValue(from: preRes.cookies, name: "XSRF-TOKEN")
+        var cookieStr = "lk_etu_ru_session=\(actualSession)"
         var headers: [String: String] = [
             "Accept": "application/json",
             "X-Requested-With": "XMLHttpRequest",
@@ -957,7 +1299,7 @@ actor EtuNativeBackend {
     private func lkPatch(path: String, lkCookie: String) async throws -> String {
         let headers = try await lkCsrfHeaders(lkCookie: lkCookie)
         let res = try await performHTTP(
-            session: .shared,
+            session: manualSession,
             method: "PATCH",
             urlString: "\(lkBase)\(path)",
             headers: headers
@@ -982,7 +1324,7 @@ actor EtuNativeBackend {
             return "\(ek)=\(ev)"
         }.joined(separator: "&")
         let res = try await performHTTP(
-            session: .shared,
+            session: manualSession,
             method: "POST",
             urlString: "\(lkBase)\(path)",
             headers: headers,
@@ -1001,7 +1343,7 @@ actor EtuNativeBackend {
         let status: Int
         let body: String
         let location: String?
-        let setCookies: [String]
+        let cookies: [HTTPCookie]
     }
 
     private func performHTTP(
@@ -1016,6 +1358,7 @@ actor EtuNativeBackend {
         }
         var req = URLRequest(url: url, timeoutInterval: 25)
         req.httpMethod = method
+        req.httpShouldHandleCookies = false
         for (k, v) in headers {
             req.setValue(v, forHTTPHeaderField: k)
         }
@@ -1027,15 +1370,14 @@ actor EtuNativeBackend {
         let status = http?.statusCode ?? 0
         let text = String(data: data, encoding: .utf8) ?? ""
         let loc = http?.value(forHTTPHeaderField: "Location")
-        var setCookies: [String] = []
+        var strHeaders: [String: String] = [:]
         if let http {
             for (k, v) in http.allHeaderFields {
-                if "\(k)".lowercased() == "set-cookie" {
-                    setCookies.append("\(v)")
-                }
+                strHeaders["\(k)"] = "\(v)"
             }
         }
-        return HTTPResult(status: status, body: text, location: loc, setCookies: setCookies)
+        let cookies = HTTPCookie.cookies(withResponseHeaderFields: strHeaders, for: url)
+        return HTTPResult(status: status, body: text, location: loc, cookies: cookies)
     }
 
     // MARK: - Utilities
@@ -1044,17 +1386,22 @@ actor EtuNativeBackend {
         comps?.queryItems?.first(where: { $0.name == name })?.value
     }
 
-    private func extractCookieValue(headers: [String], name: String) -> String? {
-        let pattern = "(?:^|;\\s*|,)\\s*\(NSRegularExpression.escapedPattern(for: name))=([^;]+)"
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-        for hdr in headers {
-            let range = NSRange(hdr.startIndex..<hdr.endIndex, in: hdr)
-            if let match = regex.firstMatch(in: hdr, range: range),
-               let r = Range(match.range(at: 1), in: hdr) {
-                return String(hdr[r])
+    private func cookieValue(from cookies: [HTTPCookie], name: String) -> String? {
+        cookies.last(where: { $0.name == name && !$0.value.isEmpty })?.value
+    }
+
+    private func updateCookieJar(_ jar: inout [String: String], from cookies: [HTTPCookie]) {
+        for c in cookies where !c.name.isEmpty {
+            if c.value.isEmpty {
+                jar.removeValue(forKey: c.name)
+            } else {
+                jar[c.name] = c.value
             }
         }
-        return nil
+    }
+
+    private func cookieHeader(_ jar: [String: String]) -> String {
+        jar.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
     }
 
     private func parseDict(_ raw: String) -> [String: Any] {
