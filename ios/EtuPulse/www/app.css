@@ -1532,3 +1532,14 @@ body.sheet-open .tab-bar {
 .map-bldg.active .map-bldg-num {
   fill: var(--blue);
 }
+
+/* Campus map v2 (OSM-based) */
+.map-green { fill: rgba(40, 167, 69, 0.18); stroke: none; }
+.map-other { fill: rgba(120, 120, 128, 0.2); stroke: rgba(120, 120, 128, 0.28); stroke-width: 0.6; }
+.map-roadline { fill: none; stroke: var(--surface); stroke-linecap: round; stroke-linejoin: round; }
+.map-minor { fill: rgba(0, 122, 255, 0.1); stroke: rgba(0, 122, 255, 0.35); stroke-width: 0.8; }
+.map-street-lbl { fill: var(--text-sec); font-size: 11px; font-weight: 700; letter-spacing: 0.2px; paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
+.map-compass { fill: var(--surface); stroke: var(--border); }
+.campus-svg .map-bldg-shape { stroke-width: 1.2; fill: rgba(0, 122, 255, 0.12); stroke-opacity: 0.7; }
+.campus-svg .map-bldg.active .map-bldg-shape { fill: rgba(0, 122, 255, 0.4); stroke-width: 2; }
+.campus-svg .map-bldg-num { font-size: 20px; paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; }
