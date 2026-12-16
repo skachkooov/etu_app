@@ -2,4 +2,5 @@
 <resources>
     <string name="app_name">ЛЭТИ Пульс</string>
     <string name="widget_description">Текущая и ближайшие пары ЛЭТИ на экране</string>
+    <string name="exam_widget_description">Обратный отсчёт до ближайшего экзамена ЛЭТИ</string>
 </resources>

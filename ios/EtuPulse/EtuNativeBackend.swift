@@ -726,10 +726,31 @@ actor EtuNativeBackend {
             }
             lessons.sort { $0.startMs < $1.startMs }
 
+            var exams: [SharedExam] = []
+            if let rawExams = body["exams"] as? [Any] {
+                for item in rawExams.prefix(100) {
+                    guard let d = item as? [String: Any],
+                          let ts = numberValue(d["timestampMs"]),
+                          ts > 0 else { continue }
+                    let id = (d["id"] as? String) ?? (d["id"] as? NSNumber)?.stringValue ?? String(Int64(ts))
+                    exams.append(SharedExam(
+                        id: id,
+                        timestampMs: ts,
+                        dateLabel: (d["dateLabel"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                        timeLabel: (d["timeLabel"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                        title: (d["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                        room: (d["room"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                        teacher: (d["teacher"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    ))
+                }
+                exams.sort { $0.timestampMs < $1.timestampMs }
+            }
+
             let schedule = SharedSchedule(
                 group: group,
                 updatedMs: Date().timeIntervalSince1970 * 1000.0,
-                lessons: lessons
+                lessons: lessons,
+                exams: exams
             )
             guard SharedStore.save(schedule) else {
                 return (500, errJSON("Не удалось сохранить расписание"))
@@ -781,6 +802,27 @@ actor EtuNativeBackend {
                 return (401, errJSON(msg))
             } catch {
                 return (502, errJSON(error.localizedDescription))
+            }
+        }
+
+        if path == "/api/native/save-file" && method == "POST" {
+            let body = parseDict(bodyStr)
+            let reqName = (body["name"] as? String) ?? "file"
+            let safeName = sanitizeFilename(reqName, fallback: "file")
+            let b64 = (body["contentBase64"] as? String) ?? ""
+            guard !b64.isEmpty, let data = Data(base64Encoded: b64),
+                  !data.isEmpty, data.count <= 5 * 1024 * 1024 else {
+                return (400, errJSON("Некорректные данные или размер файла"))
+            }
+            do {
+                let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent(safeName)
+                try data.write(to: tmpURL, options: .atomic)
+                await MainActor.run {
+                    Self.presentShareSheet(for: tmpURL)
+                }
+                return (200, stringify(["ok": true, "name": safeName]))
+            } catch {
+                return (500, errJSON(error.localizedDescription))
             }
         }
 

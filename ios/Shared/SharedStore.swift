@@ -17,15 +17,29 @@ struct SharedLesson: Codable, Hashable {
     var end: Date { Date(timeIntervalSince1970: endMs / 1000.0) }
 }
 
+struct SharedExam: Codable, Hashable {
+    let id: String
+    let timestampMs: Double
+    let dateLabel: String
+    let timeLabel: String
+    let title: String
+    let room: String
+    let teacher: String
+
+    var date: Date { Date(timeIntervalSince1970: timestampMs / 1000.0) }
+}
+
 struct SharedSchedule: Codable {
     var group: String
     var updatedMs: Double
     var lessons: [SharedLesson]
+    var exams: [SharedExam]?
 }
 
 enum SharedStore {
     static let appGroupID = "group.ru.etupulse.app"
     static let widgetKind = "EtuPulseScheduleWidget"
+    static let examWidgetKind = "EtuPulseExamWidget"
     private static let fileName = "schedule.json"
 
     private static var fileURL: URL? {
@@ -80,6 +94,14 @@ enum SharedFormat {
         return f
     }()
 
+    private static let shortDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "ru_RU")
+        f.timeZone = moscow
+        f.dateFormat = "d MMM"
+        return f
+    }()
+
     private static var calendar: Calendar {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = moscow
@@ -88,6 +110,25 @@ enum SharedFormat {
 
     static func time(_ date: Date) -> String {
         timeFormatter.string(from: date)
+    }
+
+    static func shortDate(_ date: Date) -> String {
+        shortDateFormatter.string(from: date)
+    }
+
+    static func moscowStartOfDay(for date: Date) -> Date {
+        calendar.startOfDay(for: date)
+    }
+
+    static func nextMoscowMidnight(after date: Date) -> Date {
+        let start = calendar.startOfDay(for: date)
+        return calendar.date(byAdding: .day, value: 1, to: start) ?? date.addingTimeInterval(86400)
+    }
+
+    static func dayDiff(to target: Date, relativeTo reference: Date) -> Int {
+        let startRef = calendar.startOfDay(for: reference)
+        let startTarget = calendar.startOfDay(for: target)
+        return calendar.dateComponents([.day], from: startRef, to: startTarget).day ?? 0
     }
 
     static func timeRange(_ lesson: SharedLesson) -> String {

@@ -14,10 +14,21 @@ data class NativeLesson(
     val teacher: String
 )
 
+data class NativeExam(
+    val id: String,
+    val timestampMs: Long,
+    val dateLabel: String,
+    val timeLabel: String,
+    val title: String,
+    val room: String,
+    val teacher: String
+)
+
 data class NativeSchedule(
     val group: String,
     val updatedMs: Long,
-    val lessons: List<NativeLesson>
+    val lessons: List<NativeLesson>,
+    val exams: List<NativeExam> = emptyList()
 )
 
 data class NativeSettings(
@@ -69,10 +80,23 @@ class NativeScheduleStore(context: Context) {
                 put("teacher", l.teacher)
             })
         }
+        val exArr = JSONArray()
+        for (ex in schedule.exams) {
+            exArr.put(JSONObject().apply {
+                put("id", ex.id)
+                put("timestampMs", ex.timestampMs)
+                put("dateLabel", ex.dateLabel)
+                put("timeLabel", ex.timeLabel)
+                put("title", ex.title)
+                put("room", ex.room)
+                put("teacher", ex.teacher)
+            })
+        }
         val obj = JSONObject().apply {
             put("group", schedule.group)
             put("updatedMs", schedule.updatedMs)
             put("lessons", arr)
+            put("exams", exArr)
         }
         prefs.edit().putString(KEY_SCHEDULE, obj.toString()).apply()
     }
@@ -101,10 +125,30 @@ class NativeScheduleStore(context: Context) {
                 )
             }
             list.sortBy { it.startMs }
+            val exArr = obj.optJSONArray("exams") ?: JSONArray()
+            val exams = ArrayList<NativeExam>(exArr.length())
+            for (i in 0 until exArr.length()) {
+                val item = exArr.optJSONObject(i) ?: continue
+                val ts = item.optLong("timestampMs", 0L)
+                if (ts <= 0L) continue
+                exams.add(
+                    NativeExam(
+                        id = item.optString("id", ts.toString()),
+                        timestampMs = ts,
+                        dateLabel = item.optString("dateLabel", ""),
+                        timeLabel = item.optString("timeLabel", ""),
+                        title = item.optString("title", ""),
+                        room = item.optString("room", ""),
+                        teacher = item.optString("teacher", "")
+                    )
+                )
+            }
+            exams.sortBy { it.timestampMs }
             NativeSchedule(
                 group = obj.optString("group", ""),
                 updatedMs = obj.optLong("updatedMs", 0L),
-                lessons = list
+                lessons = list,
+                exams = exams
             )
         }.getOrNull()
     }

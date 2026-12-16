@@ -476,20 +476,211 @@ function buildUpcomingNativeLessons() {
   return result;
 }
 
+function buildUpcomingNativeExams() {
+  const result = [];
+  const seen = new Set();
+  const cutoff = Date.now() - 86400000;
+  for (const ex of state.exams || []) {
+    const ts = Number(ex.timestamp);
+    if (!Number.isFinite(ts) || ts <= 0) continue;
+    const timestampMs = ts * 1000;
+    if (timestampMs < cutoff) continue;
+    const title = String(ex.name || "Экзамен").trim();
+    const id = `${ts}_${title}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    result.push({
+      id,
+      timestampMs,
+      dateLabel: String(ex.date || "").trim(),
+      timeLabel: String(ex.start_time || "").trim(),
+      title,
+      room: String(ex.room || "").trim(),
+      teacher: [ex.teacher, ex.secondTeacher].filter(Boolean).join(", "),
+    });
+  }
+  result.sort((a, b) => a.timestampMs - b.timestampMs);
+  return result;
+}
+
 async function syncNativeSchedule(showToast = false) {
   if (!isNativeApp()) return;
   try {
     const lessons = buildUpcomingNativeLessons();
+    const exams = buildUpcomingNativeExams();
     await apiFetch("/api/native/sync", {
       method: "POST",
-      body: JSON.stringify({ group: state.groupNumber, lessons }),
+      body: JSON.stringify({ group: state.groupNumber, lessons, exams }),
     });
     if (showToast) {
-      toast(`Виджет обновлён (пар: ${lessons.length})`, "success");
+      toast(
+        `Виджеты обновлены (пар: ${lessons.length}${exams.length ? `, экз.: ${exams.length}` : ""})`,
+        "success"
+      );
     }
   } catch (e) {
     if (showToast) toast(e.message || "Не удалось обновить виджет", "error");
   }
+}
+
+function icsUtc(ms) {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}T${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}Z`;
+}
+
+function icsEsc(s) {
+  return String(s || "")
+    .replace(/\\/g, "\\\\")
+    .replace(/;/g, "\\;")
+    .replace(/,/g, "\\,")
+    .replace(/\r?\n/g, "\\n");
+}
+
+function utf8ToBase64(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function hasScheduleDataForExport() {
+  const hasLessons = Object.values(state.scheduleDays || {}).some((d) => (d?.lessons || []).length > 0);
+  return hasLessons || (state.exams || []).length > 0;
+}
+
+function buildScheduleIcs() {
+  const lines = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//LETI Pulse//ETU Schedule//RU",
+    "CALSCALE:GREGORIAN",
+    "METHOD:PUBLISH",
+    `X-WR-CALNAME:${icsEsc(`ЛЭТИ гр. ${state.groupNumber || ""}`.trim())}`,
+    "X-WR-TIMEZONE:Europe/Moscow",
+  ];
+  const dtStamp = icsUtc(Date.now());
+  const wm0 = getWeekMeta(0);
+  const wm1 = getWeekMeta(1);
+  let semEndMs = wm0.monday.getTime() + 16 * 7 * 86400000;
+  if (state.semester?.endDate) {
+    const parsed = Date.parse(state.semester.endDate);
+    if (Number.isFinite(parsed) && parsed > wm0.monday.getTime()) {
+      semEndMs = parsed;
+    }
+  }
+
+  let idx = 0;
+  for (let dayIdx = 0; dayIdx < 6; dayIdx++) {
+    const raw = state.scheduleDays?.[String(dayIdx)]?.lessons || [];
+    for (const l of raw) {
+      const sm = String(l.start_time || "").match(/^(\d{1,2}):(\d{2})$/);
+      const em = String(l.end_time || "").match(/^(\d{1,2}):(\d{2})$/);
+      if (!sm || !em) continue;
+      const isParity = l.week === "1" || l.week === "2";
+      const useNext = isParity && l.week !== wm0.parity;
+      const d = (useNext ? wm1 : wm0).dates[dayIdx];
+      if (!d) continue;
+      const startMs = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate(), Number(sm[1]) - 3, Number(sm[2]), 0);
+      const endMs = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate(), Number(em[1]) - 3, Number(em[2]), 0);
+      if (endMs <= startMs) continue;
+      const untilD = new Date(Math.max(semEndMs, startMs));
+      const p = (n) => String(n).padStart(2, "0");
+      const untilStr = `${untilD.getUTCFullYear()}${p(untilD.getUTCMonth() + 1)}${p(untilD.getUTCDate())}T235959Z`;
+      const meta = subjectMeta(l.subjectType);
+      const teachers = [l.teacher, l.second_teacher].filter(Boolean).join(", ");
+      const descParts = [];
+      if (meta.label) descParts.push(meta.label);
+      if (teachers) descParts.push(`Преподаватель: ${teachers}`);
+      if (state.groupNumber) descParts.push(`Группа ${state.groupNumber}`);
+      idx += 1;
+      lines.push(
+        "BEGIN:VEVENT",
+        `UID:etu-lesson-${state.groupNumber || "g"}-${dayIdx}-${idx}-${startMs}@etupulse`,
+        `DTSTAMP:${dtStamp}`,
+        `DTSTART:${icsUtc(startMs)}`,
+        `DTEND:${icsUtc(endMs)}`,
+        `RRULE:FREQ=WEEKLY;INTERVAL=${isParity ? 2 : 1};UNTIL=${untilStr}`,
+        `SUMMARY:${icsEsc(`[${meta.short}] ${l.name || "Занятие"}`)}`,
+        ...(l.room ? [`LOCATION:${icsEsc(`ауд. ${l.room}, СПбГЭТУ «ЛЭТИ»`)}`] : []),
+        ...(descParts.length ? [`DESCRIPTION:${icsEsc(descParts.join(" • "))}`] : []),
+        "END:VEVENT"
+      );
+    }
+  }
+
+  for (const ex of state.exams || []) {
+    const ts = Number(ex.timestamp);
+    if (!Number.isFinite(ts) || ts <= 0) continue;
+    const startMs = ts * 1000;
+    const endMs = startMs + 2 * 3600000;
+    const teachers = [ex.teacher, ex.secondTeacher].filter(Boolean).join(", ");
+    const descParts = ["Экзамен"];
+    if (teachers) descParts.push(`Преподаватель: ${teachers}`);
+    if (state.groupNumber) descParts.push(`Группа ${state.groupNumber}`);
+    idx += 1;
+    lines.push(
+      "BEGIN:VEVENT",
+      `UID:etu-exam-${state.groupNumber || "g"}-${idx}-${ts}@etupulse`,
+      `DTSTAMP:${dtStamp}`,
+      `DTSTART:${icsUtc(startMs)}`,
+      `DTEND:${icsUtc(endMs)}`,
+      `SUMMARY:${icsEsc(`Экзамен: ${ex.name || "Экзамен"}`)}`,
+      ...(ex.room ? [`LOCATION:${icsEsc(`ауд. ${ex.room}, СПбГЭТУ «ЛЭТИ»`)}`] : []),
+      `DESCRIPTION:${icsEsc(descParts.join(" • "))}`,
+      "BEGIN:VALARM",
+      "TRIGGER:-P1D",
+      "ACTION:DISPLAY",
+      `DESCRIPTION:${icsEsc(`Завтра экзамен: ${ex.name || "Экзамен"}`)}`,
+      "END:VALARM",
+      "END:VEVENT"
+    );
+  }
+
+  lines.push("END:VCALENDAR", "");
+  return { ics: lines.join("\r\n"), count: idx };
+}
+
+async function exportScheduleIcs() {
+  if (!hasScheduleDataForExport()) {
+    toast("Сначала загрузите расписание", "error");
+    return;
+  }
+  const { ics, count } = buildScheduleIcs();
+  if (!count) {
+    toast("Нет занятий или экзаменов с известным временем", "error");
+    return;
+  }
+  const fname = `ETU_${state.groupNumber || "schedule"}.ics`;
+  if (isNativeApp()) {
+    try {
+      await apiFetch("/api/native/save-file", {
+        method: "POST",
+        body: JSON.stringify({
+          name: fname,
+          contentType: "text/calendar; charset=utf-8",
+          contentBase64: utf8ToBase64(ics),
+        }),
+      });
+      toast(`Календарь ${fname} подготовлен (${count} событ.)`, "success");
+    } catch (e) {
+      toast(e.message || "Не удалось экспортировать календарь", "error");
+    }
+    return;
+  }
+  const blob = new Blob([ics], { type: "text/calendar;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fname;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast(`Файл расписания ${fname} скачан`, "success");
 }
 
 async function loadServerInfo() {
@@ -2412,6 +2603,7 @@ function renderSchedule(main) {
               })
               .join("")
       }
+      ${hasScheduleDataForExport() ? `<button class="btn btn-soft btn-full" id="sched-export-ics" type="button" style="margin-top:8px;">📅 В календарь (.ics)</button>` : ""}
     `;
     main.querySelectorAll("[data-sm]").forEach((b) => {
       b.onclick = () => {
@@ -2419,6 +2611,9 @@ function renderSchedule(main) {
         render();
       };
     });
+    if (document.getElementById("sched-export-ics")) {
+      document.getElementById("sched-export-ics").onclick = () => exportScheduleIcs();
+    }
     return;
   }
 
@@ -2625,6 +2820,7 @@ function renderSchedule(main) {
         ? filtered.map((l) => publicLessonCardHtml(l, dayKey)).join("")
         : `<div class="card center muted">В этот день пар нет</div>`
     }
+    ${hasScheduleDataForExport() ? `<button class="btn btn-soft btn-full" id="sched-export-ics" type="button" style="margin-top:8px;">📅 В календарь (.ics)</button>` : ""}
   `;
 
   main.querySelectorAll("[data-sm]").forEach((b) => {
@@ -2633,6 +2829,9 @@ function renderSchedule(main) {
       render();
     };
   });
+  if (document.getElementById("sched-export-ics")) {
+    document.getElementById("sched-export-ics").onclick = () => exportScheduleIcs();
+  }
   document.getElementById("wk-prev").onclick = () => {
     state.scheduleWeekOffset -= 1;
     render();
@@ -4358,8 +4557,9 @@ const ETU_CAMPUS_BUILDINGS = [
   {
     id: "1",
     label: "1 корпус",
-    subtitle: "Аптекарский проспект • угол с ул. Профессора Попова",
-    desc: "Историческое здание вдоль Аптекарского проспекта. Соединён с корпусами 2 и C.",
+    subtitle: "Аптекарский проспект • ул. Профессора Попова",
+    desc: "Историческое здание на углу Аптекарского проспекта и ул. Профессора Попова. Есть входы со стороны Аптекарского пр. и ул. Профессора Попова.",
+    passages: "Переходы: во 2 корп. (2 эт.) • в корп. C (1 эт.)",
     rooms: "Аудитории 1xxx",
   },
   {
@@ -4367,13 +4567,15 @@ const ETU_CAMPUS_BUILDINGS = [
     label: "2 корпус",
     subtitle: "Юго-запад кампуса • ул. Профессора Попова",
     desc: "Протяжённое здание вдоль ул. Профессора Попова, примыкает к 1 корпусу.",
+    passages: "Переход: в 1 корп. (2 эт.)",
     rooms: "Аудитории 2xxx",
   },
   {
     id: "3",
     label: "3 корпус",
     subtitle: "Северо-восток кампуса • у Инструментальной ул.",
-    desc: "Крупный корпус на северо-востоке территории, соединён с 5 корпусом переходами.",
+    desc: "Крупный корпус на северо-востоке территории, образует общий блок с 5 корпусом.",
+    passages: "Переход: в 5 корп. (2, 4 эт.)",
     rooms: "Аудитории 3xxx",
   },
   {
@@ -4381,6 +4583,7 @@ const ETU_CAMPUS_BUILDINGS = [
     label: "4 корпус",
     subtitle: "Север кампуса • Инструментальная улица",
     desc: "Отдельное здание у Инструментальной улицы, севернее 3 и 5 корпусов.",
+    passages: "Отдельное здание (крытых переходов нет)",
     rooms: "Аудитории 4xxx",
   },
   {
@@ -4388,21 +4591,34 @@ const ETU_CAMPUS_BUILDINGS = [
     label: "5 корпус",
     subtitle: "Главный вход • ул. Профессора Попова, 5",
     desc: "Самый большой корпус (аудиторные и лабораторные блоки), главный вход со стороны ул. Профессора Попова.",
+    passages: "Переход: в 3 корп. (2, 4 эт.)",
     rooms: "Аудитории 5xxx",
   },
   {
     id: "6",
     label: "6 корпус",
-    subtitle: "Вне схемы",
-    desc: "Корпус расположен отдельно от основной территории и на этой схеме не показан.",
+    subtitle: "ул. Профессора Попова, 37Б • отдельно от основного кампуса",
+    desc: "Бывшее здание Александро-Мариинского училища, расположено отдельно от основной территории ЛЭТИ (около 10–12 мин пешком по ул. Профессора Попова).",
+    passages: "Отдельное здание (крытых переходов нет)",
     rooms: "Аудитории 6xxx",
     offMap: true,
+    mapLinks: [
+      {
+        label: "Яндекс Карты ↗",
+        url: "https://yandex.ru/maps/?text=%D0%A1%D0%B0%D0%BD%D0%BA%D1%82-%D0%9F%D0%B5%D1%82%D0%B5%D1%80%D0%B1%D1%83%D1%80%D0%B3%2C%20%D1%83%D0%BB.%20%D0%9F%D1%80%D0%BE%D1%84%D0%B5%D1%81%D1%81%D0%BE%D1%80%D0%B0%20%D0%9F%D0%BE%D0%BF%D0%BE%D0%B2%D0%B0%2C%2037%D0%91",
+      },
+      {
+        label: "2ГИС ↗",
+        url: "https://2gis.ru/spb/search/%D0%A3%D0%BB%D0%B8%D1%86%D0%B0%20%D0%9F%D1%80%D0%BE%D1%84%D0%B5%D1%81%D1%81%D0%BE%D1%80%D0%B0%20%D0%9F%D0%BE%D0%BF%D0%BE%D0%B2%D0%B0%2C%2037%D0%91",
+      },
+    ],
   },
   {
     id: "7",
     label: "7 корпус",
     subtitle: "Внутренний двор кампуса",
     desc: "Крестообразное здание во внутренней части территории, рядом со спортивной площадкой.",
+    passages: "Отдельное здание (крытых переходов нет)",
     rooms: "Аудитории 7xxx",
   },
   {
@@ -4410,13 +4626,15 @@ const ETU_CAMPUS_BUILDINGS = [
     label: "8 корпус",
     subtitle: "Вдоль Аптекарского проспекта",
     desc: "Узкое здание вдоль Аптекарского проспекта, к северу от корпусов C и 1.",
+    passages: "Отдельное здание (крытых переходов нет)",
     rooms: "Аудитории 8xxx",
   },
   {
     id: "C",
     label: "Корпус C",
     subtitle: "Запад кампуса • у Аптекарского пр.",
-    desc: "Вспомогательный корпус между 8 и 1 корпусами.",
+    desc: "Корпус между 8 и 1 корпусами.",
+    passages: "Переход: в 1 корп. (1 эт.)",
     rooms: "Служебные помещения",
   },
   {
@@ -4424,6 +4642,7 @@ const ETU_CAMPUS_BUILDINGS = [
     label: "Корпус D",
     subtitle: "Юг кампуса • между 2 и 5 корпусами",
     desc: "Корпус рядом с ул. Профессора Попова, между 2 и 5 корпусами.",
+    passages: "Отдельное здание (крытых переходов нет)",
     rooms: "Аудитории Dxxx",
   },
 ];
@@ -4448,6 +4667,23 @@ function openCampusMapSheet() {
     const roads = ETU_MAP.roads
       .map(([w, d]) => `<path class="map-roadline" stroke-width="${w}" d="${d}" />`)
       .join("");
+    const clusterA = [ETU_MAP.b["1"]?.d, ETU_MAP.b["2"]?.d, ETU_MAP.b["C"]?.d].filter(Boolean).join("");
+    const clusterB = [ETU_MAP.b["3"]?.d, ETU_MAP.b["5"]?.d].filter(Boolean).join("");
+    const entrances = [
+      { x: 400, y: 496, ang: -21, label: "Вход в 5 корпус" },
+      { x: 44, y: 515, ang: 105, label: "Вход в 1 корпус с Аптекарского пр." },
+      { x: 84, y: 616, ang: -21, label: "Вход в 1 корпус с ул. Профессора Попова" },
+    ];
+    const entranceHtml = entrances
+      .map(
+        (en) => `
+        <g class="map-entrance" transform="translate(${en.x}, ${en.y}) rotate(${en.ang})">
+          <title>${en.label}</title>
+          <circle r="5.5" class="map-entrance-dot" />
+          <path d="M-2.6 1.5 L0 -2.3 L2.6 1.5" class="map-entrance-arrow" />
+        </g>`
+      )
+      .join("");
     const bl = Object.entries(ETU_MAP.b)
       .map(
         ([id, v]) => `
@@ -4462,7 +4698,16 @@ function openCampusMapSheet() {
       <path class="map-other" d="${ETU_MAP.other}" />
       ${roads}
       <path class="map-minor" d="${ETU_MAP.minor}" />
+      <g class="map-clusters">
+        <path class="map-cluster-halo" d="${clusterA}M145 459L160 463" />
+        <path class="map-cluster-halo" d="${clusterB}M442 352L456 347" />
+      </g>
       ${bl}
+      <g class="map-passages">
+        <path class="map-passage-outline" d="M119 580L131 576M145 459L160 463M447 345L452 355" />
+        <path class="map-passage-core" d="M119 580L131 576M145 459L160 463M447 345L452 355" />
+      </g>
+      ${entranceHtml}
       ${streetLabel(ETU_MAP.lbl.popova, "ул. Профессора Попова", -6)}
       ${streetLabel(ETU_MAP.lbl.instr, "Инструментальная ул.", -6)}
       ${streetLabel(ETU_MAP.lbl.apt, "Аптекарский пр.", -6)}
@@ -4499,6 +4744,19 @@ function openCampusMapSheet() {
         </div>
         <div class="small muted" style="margin-top:3px;">${esc(b.subtitle)}</div>
         <div class="small" style="margin-top:8px;line-height:1.45;">${esc(b.desc)}</div>
+        ${b.passages ? `<div class="small" style="margin-top:6px;color:var(--blue);font-weight:600;">${esc(b.passages)}</div>` : ""}
+        ${
+          b.mapLinks
+            ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+                ${b.mapLinks
+                  .map(
+                    (lnk) =>
+                      `<a class="btn btn-soft btn-sm" href="${esc(lnk.url)}" target="_blank" rel="noopener" style="text-decoration:none;">${esc(lnk.label)}</a>`
+                  )
+                  .join("")}
+              </div>`
+            : ""
+        }
         <div class="small muted" style="margin-top:8px;">Первая цифра номера аудитории — номер корпуса, вторая — этаж.</div>
       </div>
     `;

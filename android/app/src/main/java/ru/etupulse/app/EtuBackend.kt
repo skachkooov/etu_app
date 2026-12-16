@@ -1529,14 +1529,38 @@ class EtuBackend(
                 )
             }
             lessons.sortBy { it.startMs }
+            val rawExams = body.optJSONArray("exams")
+            val exams = ArrayList<NativeExam>(rawExams?.length() ?: 0)
+            if (rawExams != null) {
+                val exLimit = minOf(rawExams.length(), 100)
+                for (i in 0 until exLimit) {
+                    val d = rawExams.optJSONObject(i) ?: continue
+                    val ts = d.optLong("timestampMs", 0L)
+                    if (ts <= 0L) continue
+                    exams.add(
+                        NativeExam(
+                            id = d.optString("id", ts.toString()),
+                            timestampMs = ts,
+                            dateLabel = d.optString("dateLabel", "").trim(),
+                            timeLabel = d.optString("timeLabel", "").trim(),
+                            title = d.optString("title", "").trim(),
+                            room = d.optString("room", "").trim(),
+                            teacher = d.optString("teacher", "").trim()
+                        )
+                    )
+                }
+                exams.sortBy { it.timestampMs }
+            }
             nativeStore.saveSchedule(
                 NativeSchedule(
                     group = group,
                     updatedMs = System.currentTimeMillis(),
-                    lessons = lessons
+                    lessons = lessons,
+                    exams = exams
                 )
             )
             NextLessonWidgetProvider.updateAll(context)
+            ExamCountdownWidgetProvider.updateAll(context)
             NotificationHelper.rescheduleAll(context)
             return 200 to JSONObject().apply {
                 put("ok", true)
@@ -1571,68 +1595,96 @@ class EtuBackend(
             val dl = lkDownloadBytes(targetUrl, lk)
             val reqName = body.optString("name", "")
             val safeName = sanitizeFilename(reqName.ifBlank { dl.filename }, "file")
+            return 200 to deliverBytesToDevice(dl.bytes, dl.contentType, safeName, openAfterSave = (mode != "save"))
+        }
 
-            var savedDownloads = false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
-                    put(MediaStore.Downloads.MIME_TYPE, dl.contentType)
-                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                    put(MediaStore.Downloads.IS_PENDING, 1)
-                }
-                val resolver = context.contentResolver
-                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                if (uri != null) {
-                    runCatching {
-                        resolver.openOutputStream(uri)?.use { it.write(dl.bytes) }
-                        values.clear()
-                        values.put(MediaStore.Downloads.IS_PENDING, 0)
-                        resolver.update(uri, values, null, null)
-                        savedDownloads = true
-                    }.onFailure {
-                        runCatching { resolver.delete(uri, null, null) }
-                    }
-                }
+        if (path == "/api/native/save-file" && method == "POST") {
+            val body = parseJsonObjectSafe(bodyStr)
+            val rawName = body.optString("name", "file")
+            val safeName = sanitizeFilename(rawName, "file")
+            val rawType = body.optString("contentType", "application/octet-stream")
+                .substringBefore(';').trim().lowercase()
+            val ctype = when (rawType) {
+                "text/calendar", "text/plain", "application/octet-stream" -> rawType
+                else -> "application/octet-stream"
             }
-
-            var opened = false
-            if (mode != "save") {
-                val shareDir = File(context.cacheDir, "shared_files").apply { mkdirs() }
-                val outFile = File(shareDir, safeName)
-                outFile.writeBytes(dl.bytes)
-                val fileUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
-                val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(fileUri, dl.contentType)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                opened = runCatching {
-                    context.startActivity(viewIntent)
-                    true
-                }.getOrElse {
-                    runCatching {
-                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                            type = dl.contentType
-                            putExtra(Intent.EXTRA_STREAM, fileUri)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                        val chooser = Intent.createChooser(sendIntent, safeName).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                        context.startActivity(chooser)
-                        true
-                    }.getOrDefault(false)
-                }
+            val b64 = body.optString("contentBase64", "")
+            if (b64.isBlank()) return 400 to errJson("Пустое содержимое файла")
+            val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+                ?: return 400 to errJson("Некорректные данные файла")
+            if (bytes.isEmpty() || bytes.size > 5 * 1024 * 1024) {
+                return 400 to errJson("Недопустимый размер файла")
             }
-
-            return 200 to JSONObject().apply {
-                put("ok", true)
-                put("saved", savedDownloads)
-                put("opened", opened)
-                put("name", safeName)
-            }.toString()
+            return 200 to deliverBytesToDevice(bytes, ctype, safeName, openAfterSave = true)
         }
 
         return 404 to errJson("Неизвестный маршрут")
+    }
+
+    private fun deliverBytesToDevice(
+        bytes: ByteArray,
+        contentType: String,
+        safeName: String,
+        openAfterSave: Boolean
+    ): String {
+        var savedDownloads = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                put(MediaStore.Downloads.MIME_TYPE, contentType)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            if (uri != null) {
+                runCatching {
+                    resolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                    savedDownloads = true
+                }.onFailure {
+                    runCatching { resolver.delete(uri, null, null) }
+                }
+            }
+        }
+
+        var opened = false
+        if (openAfterSave) {
+            val shareDir = File(context.cacheDir, "shared_files").apply { mkdirs() }
+            val outFile = File(shareDir, safeName)
+            outFile.writeBytes(bytes)
+            val fileUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(fileUri, contentType)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            opened = runCatching {
+                context.startActivity(viewIntent)
+                true
+            }.getOrElse {
+                runCatching {
+                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = contentType
+                        putExtra(Intent.EXTRA_STREAM, fileUri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    val chooser = Intent.createChooser(sendIntent, safeName).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(chooser)
+                    true
+                }.getOrDefault(false)
+            }
+        }
+
+        return JSONObject().apply {
+            put("ok", true)
+            put("saved", savedDownloads)
+            put("opened", opened)
+            put("name", safeName)
+        }.toString()
     }
 
     fun checkLkAlerts(): Boolean {

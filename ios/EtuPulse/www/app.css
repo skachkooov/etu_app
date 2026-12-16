@@ -1537,24 +1537,33 @@ body.sheet-open .tab-bar {
 :root {
   --map-bldg-fill: #dcecff;
   --map-bldg-active: #5aa9ff;
+  --map-cluster-halo: rgba(0, 122, 255, 0.22);
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --map-bldg-fill: #1b2f49;
     --map-bldg-active: #1d5fa8;
+    --map-cluster-halo: rgba(10, 132, 255, 0.30);
   }
 }
 
 :root[data-theme="dark"] {
   --map-bldg-fill: #1b2f49;
   --map-bldg-active: #1d5fa8;
+  --map-cluster-halo: rgba(10, 132, 255, 0.30);
 }
 
 .map-green { fill: rgba(40, 167, 69, 0.18); stroke: none; }
 .map-other { fill: rgba(120, 120, 128, 0.2); stroke: rgba(120, 120, 128, 0.28); stroke-width: 0.6; }
 .map-roadline { fill: none; stroke: var(--surface); stroke-linecap: round; stroke-linejoin: round; }
 .map-minor { fill: rgba(120, 120, 128, 0.24); stroke: rgba(120, 120, 128, 0.42); stroke-width: 0.8; }
+.map-cluster-halo { fill: none; stroke: var(--map-cluster-halo); stroke-width: 8; stroke-linejoin: round; stroke-linecap: round; pointer-events: none; }
+.map-passages { pointer-events: none; }
+.map-passage-outline { fill: none; stroke: var(--blue); stroke-width: 7.5; stroke-linecap: round; }
+.map-passage-core { fill: none; stroke: var(--map-bldg-fill); stroke-width: 4.5; stroke-linecap: round; }
+.map-entrance-dot { fill: var(--green); stroke: var(--surface); stroke-width: 1.6; }
+.map-entrance-arrow { fill: none; stroke: #ffffff; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .map-street-lbl { fill: var(--text-sec); font-size: 11px; font-weight: 700; letter-spacing: 0.2px; paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
 .map-compass { fill: var(--surface); stroke: var(--border); }
 .campus-svg .map-bldg-shape { stroke-width: 1.2; fill: var(--map-bldg-fill); stroke-opacity: 0.7; }
