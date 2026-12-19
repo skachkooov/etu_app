@@ -922,6 +922,98 @@ function selectTeacher(t) {
   loadTeacherSchedule(state.selectedTeacher);
 }
 
+function normTeacherKey(s) {
+  return String(s || "")
+    .toLowerCase()
+    .replace(/ё/g, "е")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function compactTeacherKey(s) {
+  return normTeacherKey(s).replace(/\.\s+/g, ".");
+}
+
+function findTeacherInList(rawName, rawId) {
+  const list = state.teachers || [];
+  if (rawId !== undefined && rawId !== null && String(rawId).trim() !== "") {
+    const byId = list.find((t) => String(t.id) === String(rawId));
+    if (byId) return byId;
+  }
+  const nk = normTeacherKey(rawName);
+  if (!nk) return null;
+  const ck = compactTeacherKey(rawName);
+  const byFull = list.find((t) => normTeacherKey(t.fullName) === nk);
+  if (byFull) return byFull;
+  const byInit = list.find((t) => compactTeacherKey(t.initials) === ck);
+  if (byInit) return byInit;
+  const parts = ck.split(" ");
+  if (parts.length >= 2 && parts[0].length > 1) {
+    const surname = parts[0];
+    const firstInit = parts[1][0];
+    const candidates = list.filter((t) => {
+      const tp = normTeacherKey(t.fullName).split(" ");
+      return tp[0] === surname && tp[1] && tp[1][0] === firstInit;
+    });
+    if (candidates.length === 1) return candidates[0];
+  }
+  return null;
+}
+
+async function openTeacherByName(rawName, rawId) {
+  if (!state.teachers.length && !state.loading.teachers) {
+    await loadTeachers();
+  }
+  const found = findTeacherInList(rawName, rawId);
+  if (found) {
+    state.tab = "schedule";
+    state.scheduleMode = "teachers";
+    state.scheduleShowAllWeeks = false;
+    selectTeacher(found);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    return;
+  }
+  if (rawId && /^\d+$/.test(String(rawId))) {
+    state.tab = "schedule";
+    state.scheduleMode = "teachers";
+    state.scheduleShowAllWeeks = false;
+    selectTeacher({ id: Number(rawId), initials: rawName, fullName: rawName });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    return;
+  }
+  const surname = String(rawName || "").trim().split(/\s+/)[0] || "";
+  state.tab = "schedule";
+  state.scheduleMode = "teachers";
+  render();
+  toast(`Не удалось найти «${rawName}» — выберите из списка`, "info");
+  openTeacherPickerSheet(surname);
+}
+
+function teacherLinksHtml(entries) {
+  const valid = (entries || []).filter((e) => e && e.name);
+  if (!valid.length) return "";
+  return valid
+    .map(
+      (e) =>
+        `<button class="teacher-inline-link" type="button" data-open-teacher="${esc(e.name)}"${
+          e.id !== undefined && e.id !== null && String(e.id).trim() !== ""
+            ? ` data-open-teacher-id="${esc(e.id)}"`
+            : ""
+        }>${esc(e.name)}</button>`
+    )
+    .join(", ");
+}
+
+function bindTeacherLinks(container) {
+  if (!container) return;
+  container.querySelectorAll("[data-open-teacher]").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      openTeacherByName(btn.dataset.openTeacher || "", btn.dataset.openTeacherId || "");
+    };
+  });
+}
+
 function getGroupTeacherHints() {
   if (!state.teachers.length) return [];
   const names = new Set();
@@ -1820,12 +1912,12 @@ function openGroupPickerSheet() {
   });
 }
 
-async function openTeacherPickerSheet() {
-  let query = "";
+async function openTeacherPickerSheet(initialQuery = "") {
+  let query = String(initialQuery || "");
 
   openSheet("Выбор преподавателя", (body) => {
     body.innerHTML = `
-      <input class="input" id="tp-search" type="search" placeholder="Фамилия или имя (например, Пыко)" value="" />
+      <input class="input" id="tp-search" type="search" placeholder="Фамилия или имя (например, Пыко)" value="${esc(query)}" />
       <div id="tp-quick"></div>
       <div id="tp-list" class="sheet-scroll-list"></div>
     `;
@@ -2176,6 +2268,7 @@ function bindNoteButtons(container) {
       openNoteSheet(btn.dataset.noteKey, btn.dataset.noteTitle || "Занятие", btn.dataset.noteSub || "");
     };
   });
+  bindTeacherLinks(container);
 }
 
 function attendanceCardHtml(l, isCurrent) {
@@ -2191,7 +2284,11 @@ function attendanceCardHtml(l, isCurrent) {
     statusPill = `<span class="pill pill-gray">— Не отмечен</span>`;
   }
 
-  const teachers = (l.teachers || []).map(shortName).filter(Boolean).join(", ");
+  const teacherObjs = (l.teachers || [])
+    .map((t) => ({ name: shortName(t), id: t?.id }))
+    .filter((t) => t.name);
+  const teachers = teacherObjs.map((t) => t.name).join(", ");
+  const teachersHtml = teacherLinksHtml(teacherObjs);
   const st = formatTime(l.start);
   const en = formatTime(l.end);
   const canMark = canMarkLesson(l);
@@ -2231,7 +2328,7 @@ function attendanceCardHtml(l, isCurrent) {
             ${l.isDistant ? `<span class="pill pill-purple">🌐 Дистант</span>` : l.room ? `<span class="small muted">ауд. ${esc(l.room)}</span>` : ""}
           </div>
           <div class="lesson-title">${esc(l.lesson?.title || "Занятие")}</div>
-          ${teachers ? `<div class="lesson-sub">${esc(teachers)}</div>` : ""}
+          ${teachersHtml ? `<div class="lesson-sub">${teachersHtml}</div>` : ""}
         </div>
       </div>
       <div class="lesson-footer">
@@ -2256,11 +2353,15 @@ function publicLessonCardHtml(l, dayIdx, opts = {}) {
     ? `tpub|${state.selectedTeacher?.id || "0"}|${dayIdx}|${l.start_time}|${l.name}|${l.subjectType || ""}`
     : `pub|${dayIdx}|${l.start_time}|${l.name}|${l.subjectType || ""}`;
   const note = getNote(noteKey);
+  const teacherObjs = isTeacher
+    ? []
+    : [l.teacher, l.second_teacher].filter(Boolean).map((name) => ({ name: String(name).trim() })).filter((t) => t.name);
   const subInfo = isTeacher
     ? (l.groups || []).length
       ? `Группы: ${l.groups.join(", ")}`
       : ""
-    : [l.teacher, l.second_teacher].filter(Boolean).join(", ");
+    : teacherObjs.map((t) => t.name).join(", ");
+  const subInfoHtml = isTeacher ? esc(subInfo) : teacherLinksHtml(teacherObjs);
   const sm = subjectMeta(l.subjectType);
 
   return `
@@ -2277,7 +2378,7 @@ function publicLessonCardHtml(l, dayIdx, opts = {}) {
             ${l.room ? `<span class="small muted">ауд. ${esc(l.room)}</span>` : ""}
           </div>
           <div class="lesson-title">${esc(l.name)}</div>
-          ${subInfo ? `<div class="lesson-sub">${esc(subInfo)}</div>` : ""}
+          ${subInfoHtml ? `<div class="lesson-sub">${subInfoHtml}</div>` : ""}
           ${l.comment ? `<div class="small muted" style="margin-top:4px;">${esc(l.comment)}</div>` : ""}
         </div>
       </div>
@@ -2686,7 +2787,11 @@ function renderSchedule(main) {
           ? `<div class="card center muted">Расписание экзаменов для группы ${esc(state.groupNumber)} пока не опубликовано.</div>`
           : state.exams
               .map((ex) => {
-                const teachers = [ex.teacher, ex.secondTeacher].filter(Boolean).join(", ");
+                const teacherObjs = [ex.teacher, ex.secondTeacher]
+                  .filter(Boolean)
+                  .map((name) => ({ name: String(name).trim() }))
+                  .filter((t) => t.name);
+                const teachersHtml = teacherLinksHtml(teacherObjs);
                 let badge = "";
                 if (ex.timestamp) {
                   const d = new Date(ex.timestamp * 1000);
@@ -2705,7 +2810,7 @@ function renderSchedule(main) {
                     </div>
                     <div class="lesson-title">${esc(ex.name)}</div>
                     <div class="meta-row" style="margin-top:6px;margin-bottom:0;">
-                      ${teachers ? `<span class="small muted">${esc(teachers)}</span>` : ""}
+                      ${teachersHtml ? `<span class="small muted">${teachersHtml}</span>` : ""}
                       <span class="spacer"></span>
                       ${ex.room ? `<span class="small muted">ауд. ${esc(ex.room)}</span>` : ""}
                     </div>
@@ -2725,6 +2830,7 @@ function renderSchedule(main) {
     if (document.getElementById("sched-export-ics")) {
       document.getElementById("sched-export-ics").onclick = () => exportScheduleIcs();
     }
+    bindTeacherLinks(main);
     return;
   }
 

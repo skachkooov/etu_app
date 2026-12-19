@@ -1575,3 +1575,22 @@ body.sheet-open .tab-bar {
   border-color: rgba(0, 122, 255, 0.35);
   background: linear-gradient(135deg, rgba(0, 122, 255, 0.10), rgba(88, 86, 214, 0.08));
 }
+
+.teacher-inline-link {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  display: inline;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: rgba(128, 128, 140, 0.45);
+  text-underline-offset: 2px;
+}
+.teacher-inline-link:hover,
+.teacher-inline-link:active {
+  color: var(--blue);
+  text-decoration-color: var(--blue);
+}
