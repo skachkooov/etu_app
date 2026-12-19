@@ -58,6 +58,9 @@ const state = {
   lkMedical: null,
   lkMaxLink: null,
   canteen: null,
+  appUpdate: null,
+  updateDismissed: false,
+  loadingUpdate: false,
 
   notes: loadJSON(LS_NOTES, {}),
   theme: localStorage.getItem(LS_THEME) || "auto",
@@ -123,6 +126,34 @@ function esc(str) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function safeExternalUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    if (u.protocol === "https:" || u.protocol === "http:") return u.toString();
+  } catch {}
+  return null;
+}
+
+const SAFE_RASTER_MIMES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/gif",
+  "image/webp",
+  "image/bmp",
+  "image/avif",
+  "image/heic",
+]);
+
+function safeRasterMime(raw) {
+  const mime = String(raw || "").split(";", 1)[0].trim().toLowerCase();
+  if (!mime) return "image/jpeg";
+  if (SAFE_RASTER_MIMES.has(mime)) return mime === "image/jpg" ? "image/jpeg" : mime;
+  return null;
 }
 
 function etuWeekdayIndex(d) {
@@ -421,6 +452,82 @@ async function bootstrap() {
   state.authPending = false;
   render();
   syncNativeSchedule();
+  checkAppUpdate(false);
+}
+
+async function checkAppUpdate(manual = false) {
+  if (manual) {
+    state.loadingUpdate = true;
+    render();
+  }
+  try {
+    const res = await apiFetch(`/api/app/update${manual ? "?refresh=1" : ""}`);
+    state.appUpdate = res;
+    if (res?.hasUpdate) {
+      state.updateDismissed = false;
+      if (manual) toast(`Доступна новая версия v${res.latestVersion}`, "success");
+    } else if (manual) {
+      toast(
+        res?.currentVersion
+          ? `У вас актуальная версия (v${res.currentVersion})`
+          : "Обновлений не найдено",
+        "success"
+      );
+    }
+  } catch (e) {
+    if (manual) toast(e.message || "Не удалось проверить обновления", "error");
+  } finally {
+    if (manual) {
+      state.loadingUpdate = false;
+      render();
+    } else if (state.appUpdate?.hasUpdate) {
+      render();
+    }
+  }
+}
+
+function getUpdateDownloadLink(upd) {
+  const plat = String(state.native?.platform || "").toLowerCase();
+  if (plat === "android" && safeExternalUrl(upd?.apkUrl)) {
+    return { url: safeExternalUrl(upd.apkUrl), label: "Скачать APK ↗" };
+  }
+  if (plat === "ios" && safeExternalUrl(upd?.ipaUrl)) {
+    return { url: safeExternalUrl(upd.ipaUrl), label: "Скачать IPA ↗" };
+  }
+  const rel = safeExternalUrl(upd?.releaseUrl);
+  return rel ? { url: rel, label: "Открыть релиз ↗" } : null;
+}
+
+function updateBannerHtml() {
+  const upd = state.appUpdate;
+  if (!upd || !upd.hasUpdate || state.updateDismissed) return "";
+  const link = getUpdateDownloadLink(upd);
+  const relUrl = safeExternalUrl(upd.releaseUrl);
+  return `
+    <div class="card update-banner">
+      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;">
+        <div style="min-width:0;">
+          <div style="font-weight:700;font-size:14px;">Доступна версия v${esc(upd.latestVersion)}</div>
+          <div class="small muted" style="margin-top:2px;">Установлена v${esc(upd.currentVersion || "—")}</div>
+        </div>
+        <button class="icon-btn" type="button" data-upd-dismiss="1" aria-label="Скрыть">✕</button>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+        ${link ? `<a class="btn btn-primary btn-sm" href="${esc(link.url)}" target="_blank" rel="noopener" style="text-decoration:none;">${esc(link.label)}</a>` : ""}
+        ${relUrl && (!link || relUrl !== link.url) ? `<a class="btn btn-soft btn-sm" href="${esc(relUrl)}" target="_blank" rel="noopener" style="text-decoration:none;">Что нового ↗</a>` : ""}
+      </div>
+    </div>
+  `;
+}
+
+function bindUpdateBanner(root) {
+  const btn = root.querySelector("[data-upd-dismiss]");
+  if (btn) {
+    btn.onclick = () => {
+      state.updateDismissed = true;
+      render();
+    };
+  }
 }
 
 async function loadNativeInfo() {
@@ -1935,6 +2042,7 @@ function renderToday(main) {
 
     main.innerHTML = `
       ${seg}
+      ${updateBannerHtml()}
       <div class="card">
         <div style="font-weight:700;font-size:16px;">Войдите через ETU ID</div>
         <p class="small muted" style="margin:6px 0 12px;">
@@ -1950,6 +2058,7 @@ function renderToday(main) {
       }
     `;
     bindTodayCommon(main);
+    bindUpdateBanner(main);
     document.getElementById("t-login-btn").onclick = () => openLoginSheet();
     return;
   }
@@ -2020,11 +2129,13 @@ function renderToday(main) {
 
   main.innerHTML = `
     ${seg}
+    ${updateBannerHtml()}
     ${leaderHtml}
     ${state.errors.attendance ? `<div class="error-box">${esc(state.errors.attendance)}</div>` : ""}
     ${bodyHtml}
   `;
   bindTodayCommon(main);
+  bindUpdateBanner(main);
   if (document.getElementById("t-transfer-btn")) {
     document.getElementById("t-transfer-btn").onclick = () => openTransferLeaderSheet();
   }
@@ -2171,7 +2282,7 @@ function publicLessonCardHtml(l, dayIdx, opts = {}) {
         </div>
       </div>
       <div class="lesson-footer">
-        ${l.url ? `<a class="pill pill-purple" href="${esc(l.url)}" target="_blank" rel="noopener" style="text-decoration:none;">🔗 Подключиться</a>` : ""}
+        ${safeExternalUrl(l.url) ? `<a class="pill pill-purple" href="${esc(safeExternalUrl(l.url))}" target="_blank" rel="noopener" style="text-decoration:none;">🔗 Подключиться</a>` : ""}
         ${note.answeredTeacher ? `<span class="pill pill-green">✋ Ответил</span>` : ""}
         ${note.hasDebt ? `<span class="pill pill-orange">⚠️ Долг</span>` : ""}
         <span class="spacer"></span>
@@ -3578,7 +3689,12 @@ function renderAttachmentsHtml(files) {
 
 function loadLkImageInto(wrapEl, url, name) {
   const renderImg = (src) => {
-    wrapEl.innerHTML = `<img class="chat-img" src="${src}" alt="${esc(name)}" />`;
+    const imgEl = document.createElement("img");
+    imgEl.className = "chat-img";
+    imgEl.alt = name || "";
+    imgEl.src = src;
+    wrapEl.innerHTML = "";
+    wrapEl.appendChild(imgEl);
     wrapEl.onclick = () => openImageLightbox(url, name, src);
   };
   if (!isNativeApp()) {
@@ -3604,13 +3720,13 @@ function loadLkImageInto(wrapEl, url, name) {
   }
   apiFetch(lkFileProxyUrl(url, name, false))
     .then((res) => {
-      if (res?.base64) {
-        const mime = res.contentType || "image/jpeg";
+      const mime = safeRasterMime(res?.contentType);
+      if (res?.base64 && mime) {
         const dataUrl = `data:${mime};base64,${res.base64}`;
         __lkImageCache.set(url, dataUrl);
         renderImg(dataUrl);
       } else {
-        throw new Error("Пустой ответ");
+        throw new Error("Неподдерживаемый формат фото");
       }
     })
     .catch(() => {
@@ -4477,8 +4593,8 @@ async function openCanteenSheet(forceRefresh = false) {
                 )}</div>
                 <div class="small muted" style="margin-top:10px;">Исходное веб-табло:</div>
                 <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:12px;">
-                  <a class="btn btn-soft btn-sm" href="${esc(data.fallbackUrls?.main || "http://latte.tvstend.ru/reklama")}" target="_blank" rel="noopener" style="text-decoration:none;">Основное меню ↗</a>
-                  <a class="btn btn-soft btn-sm" href="${esc(data.fallbackUrls?.drinks || "http://latte.tvstend.ru/china4")}" target="_blank" rel="noopener" style="text-decoration:none;">Напитки ↗</a>
+                  <a class="btn btn-soft btn-sm" href="${esc(safeExternalUrl(data.fallbackUrls?.main) || "http://latte.tvstend.ru/reklama")}" target="_blank" rel="noopener" style="text-decoration:none;">Основное меню ↗</a>
+                  <a class="btn btn-soft btn-sm" href="${esc(safeExternalUrl(data.fallbackUrls?.drinks) || "http://latte.tvstend.ru/china4")}" target="_blank" rel="noopener" style="text-decoration:none;">Напитки ↗</a>
                 </div>
               </div>`
             : !visibleCats.length
@@ -5047,6 +5163,7 @@ function renderProfile(main) {
   }
 
   main.innerHTML = `
+    ${updateBannerHtml()}
     ${userCard}
     ${lkHtml}
     ${campusSectionHtml()}
@@ -5074,6 +5191,27 @@ function renderProfile(main) {
             .join("")}
         </div>
       </div>
+      <div class="list-item" id="pr-check-update" style="cursor:pointer;">
+        <div>
+          <div>Проверить обновления</div>
+          <div class="small muted">${esc(
+            state.appUpdate?.currentVersion
+              ? `Версия v${state.appUpdate.currentVersion}`
+              : state.native?.version
+              ? `Версия v${state.native.version}`
+              : state.serverInfo?.version
+              ? `Версия v${state.serverInfo.version}`
+              : "GitHub Releases"
+          )}</div>
+        </div>
+        <span class="small" style="color:var(--blue);font-weight:600;">${
+          state.loadingUpdate
+            ? "Проверка…"
+            : state.appUpdate?.hasUpdate
+            ? `v${esc(state.appUpdate.latestVersion)} • Новая`
+            : "Проверить"
+        }</span>
+      </div>
       <div class="list-item" id="pr-clear-cache" style="cursor:pointer;">
         <span style="color:var(--red);">Очистить кэш расписания</span>
       </div>
@@ -5081,8 +5219,8 @@ function renderProfile(main) {
     <div class="section-label">Порталы ЛЭТИ</div>
     <div class="card" style="padding:4px 14px;">
       ${
-        state.user && state.lkConnected && state.lkMaxLink?.url
-          ? `<a class="list-item" href="${esc(state.lkMaxLink.url)}" target="_blank" rel="noopener" style="text-decoration:none;color:var(--blue);">Чат группы${state.lkMaxLink.groupName ? ` ${esc(state.lkMaxLink.groupName)}` : ""} в MAX ↗</a>`
+        state.user && state.lkConnected && safeExternalUrl(state.lkMaxLink?.url)
+          ? `<a class="list-item" href="${esc(safeExternalUrl(state.lkMaxLink.url))}" target="_blank" rel="noopener" style="text-decoration:none;color:var(--blue);">Чат группы${state.lkMaxLink.groupName ? ` ${esc(state.lkMaxLink.groupName)}` : ""} в MAX ↗</a>`
           : ""
       }
       <a class="list-item" href="https://lk.etu.ru/student" target="_blank" rel="noopener" style="text-decoration:none;color:var(--blue);">Личный кабинет (lk.etu.ru) ↗</a>
@@ -5090,6 +5228,10 @@ function renderProfile(main) {
     </div>
   `;
 
+  bindUpdateBanner(main);
+  if (document.getElementById("pr-check-update")) {
+    document.getElementById("pr-check-update").onclick = () => checkAppUpdate(true);
+  }
   if (document.getElementById("pr-login")) document.getElementById("pr-login").onclick = () => openLoginSheet();
   if (document.getElementById("pr-lk-connect")) document.getElementById("pr-lk-connect").onclick = () => openLoginSheet();
   if (document.getElementById("pr-lk-ref")) document.getElementById("pr-lk-ref").onclick = () => loadLkData(true);

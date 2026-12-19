@@ -1,4 +1,5 @@
 import datetime
+import hashlib
 import html as html_lib
 import http.cookiejar
 import json
@@ -28,11 +29,116 @@ LK_BASE = "https://lk.etu.ru"
 PUBLIC_CACHE = {}
 GROUP_STATS_CACHE = {}
 CANTEEN_CACHE = None
+APP_UPDATE_CACHE = None
 CACHE_TTL_SECONDS = 300
 GROUP_STATS_TTL_SECONDS = 60
 CANTEEN_TTL_SECONDS = 1800
+APP_UPDATE_TTL_SECONDS = 21600
+MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
 CANTEEN_MAIN_URL = "http://latte.tvstend.ru/reklama"
 CANTEEN_DRINKS_URL = "http://latte.tvstend.ru/china4"
+GITHUB_RELEASES_LATEST_URL = "https://github.com/skachkooov/etu_app/releases/latest"
+GITHUB_RELEASES_BASE_URL = "https://github.com/skachkooov/etu_app/releases"
+SAFE_INLINE_IMAGE_TYPES = {
+    "image/jpeg",
+    "image/png",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+    "image/avif",
+}
+COOKIE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~:/+%=-]+$")
+
+
+def is_valid_cookie_token(raw):
+    return bool(raw) and len(raw) <= 4096 and bool(COOKIE_TOKEN_RE.fullmatch(raw))
+
+
+def is_allowed_https_url(raw_url, expected_host):
+    if not raw_url or any(ch in str(raw_url) for ch in ("\r", "\n", "\x00")):
+        return False
+    try:
+        p = urllib.parse.urlparse(str(raw_url))
+    except Exception:
+        return False
+    return (
+        p.scheme.lower() == "https"
+        and (p.hostname or "").lower() == expected_host.lower()
+        and p.port in (None, 443)
+        and not p.username
+        and not p.password
+    )
+
+
+def parse_version_tuple(raw):
+    nums = re.findall(r"\d+", str(raw or ""))
+    if not nums:
+        return ()
+    return tuple(int(x) for x in nums[:4])
+
+
+def is_newer_version(latest, current):
+    lt = parse_version_tuple(latest)
+    ct = parse_version_tuple(current)
+    if not lt or not ct:
+        return False
+    width = max(len(lt), len(ct))
+    lt_pad = lt + (0,) * (width - len(lt))
+    ct_pad = ct + (0,) * (width - len(ct))
+    return lt_pad > ct_pad
+
+
+def get_local_app_version():
+    try:
+        return (BASE_DIR / "VERSION").read_text(encoding="utf-8").strip().lstrip("vV")
+    except Exception:
+        return ""
+
+
+def check_app_update(force=False):
+    global APP_UPDATE_CACHE
+    now = time.time()
+    current = get_local_app_version()
+    if not force and APP_UPDATE_CACHE and (now - APP_UPDATE_CACHE[0]) < APP_UPDATE_TTL_SECONDS:
+        return APP_UPDATE_CACHE[1]
+
+    latest = None
+    release_url = f"{GITHUB_RELEASES_BASE_URL}/latest"
+    no_redir = urllib.request.build_opener(NoRedirectHandler())
+    req = urllib.request.Request(
+        GITHUB_RELEASES_LATEST_URL,
+        method="HEAD",
+        headers={"User-Agent": "EtuPulse/1.0"},
+    )
+    try:
+        with no_redir.open(req, timeout=10) as resp:
+            loc = resp.headers.get("Location") or resp.geturl()
+    except urllib.error.HTTPError as e:
+        loc = e.headers.get("Location") if e.code in (301, 302, 303, 307, 308) else None
+    except Exception:
+        loc = None
+
+    if loc:
+        m = re.search(r"/releases/tag/(v?\d+\.\d+\.\d+(?:[-+.\w]*)?)", loc)
+        if m:
+            tag = m.group(1)
+            latest = tag.lstrip("vV")
+            release_url = f"{GITHUB_RELEASES_BASE_URL}/tag/{tag}"
+
+    has_update = bool(latest and current and is_newer_version(latest, current))
+    tag_part = f"v{latest}" if latest else ""
+    payload = {
+        "currentVersion": current,
+        "latestVersion": latest or current,
+        "hasUpdate": has_update,
+        "releaseUrl": release_url,
+        "apkUrl": f"{GITHUB_RELEASES_BASE_URL}/download/{tag_part}/EtuPulse.apk" if tag_part else "",
+        "ipaUrl": f"{GITHUB_RELEASES_BASE_URL}/download/{tag_part}/EtuPulse.ipa" if tag_part else "",
+        "checkedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    if latest:
+        APP_UPDATE_CACHE = (now, payload)
+    return payload
 
 
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -226,8 +332,12 @@ def etu_id_login(email, password):
         raise RuntimeError("ETU ID не вернул ссылку перенаправления.")
 
     # 5. Deliver authorization code to digital.etu.ru callback with the session cookie
+    if not is_allowed_https_url(callback_url, "digital.etu.ru"):
+        raise RuntimeError("ETU ID вернул недопустимый адрес перенаправления.")
     current_url = callback_url
     for _ in range(5):
+        if not is_allowed_https_url(current_url, "digital.etu.ru"):
+            break
         cb_req = urllib.request.Request(
             current_url,
             headers={
@@ -250,7 +360,7 @@ def etu_id_login(email, password):
                 if not loc:
                     break
                 next_url = urllib.parse.urljoin(current_url, loc)
-                if urllib.parse.urlparse(next_url).netloc == "digital.etu.ru":
+                if is_allowed_https_url(next_url, "digital.etu.ru"):
                     current_url = next_url
                     continue
                 break
@@ -318,11 +428,13 @@ def lk_etu_id_sso(id_opener, id_headers, csrf_token):
                 with id_opener.open(app_req, timeout=15) as r:
                     cb_url = json.loads(r.read().decode("utf-8")).get("redirect")
 
-        if not cb_url:
+        if not cb_url or not is_allowed_https_url(cb_url, "lk.etu.ru"):
             return None
 
         cur_url = cb_url
         for _ in range(6):
+            if not is_allowed_https_url(cur_url, "lk.etu.ru"):
+                break
             req = urllib.request.Request(cur_url, headers={"Accept": "text/html,application/json"})
             try:
                 with lk_no_redir.open(req, timeout=15) as r:
@@ -333,7 +445,7 @@ def lk_etu_id_sso(id_opener, id_headers, csrf_token):
                     if not loc:
                         break
                     nxt = urllib.parse.urljoin(cur_url, loc)
-                    if urllib.parse.urlparse(nxt).netloc == "lk.etu.ru":
+                    if is_allowed_https_url(nxt, "lk.etu.ru"):
                         cur_url = nxt
                         continue
                 break
@@ -862,7 +974,8 @@ def fetch_canteen_menu(force=False):
 
 
 def get_group_stats_cached(cookie, group_id):
-    key = (hash(cookie), str(group_id))
+    cookie_hash = hashlib.sha256(str(cookie).encode("utf-8")).hexdigest()
+    key = (cookie_hash, str(group_id))
     now = time.time()
     entry = GROUP_STATS_CACHE.get(key)
     if entry and (now - entry[0]) < GROUP_STATS_TTL_SECONDS:
@@ -940,11 +1053,34 @@ class EtuPulseHandler(BaseHTTPRequestHandler):
         print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] {self.address_string()} - {format % args}", flush=True)
 
     def read_json_body(self):
-        length = int(self.headers.get("Content-Length", "0") or 0)
-        if length <= 0:
+        raw_len = self.headers.get("Content-Length", "0") or "0"
+        try:
+            length = int(raw_len)
+        except ValueError:
+            raise ValueError("Некорректный заголовок Content-Length.")
+        if length < 0:
+            raise ValueError("Некорректный размер тела запроса.")
+        if length > MAX_JSON_BODY_BYTES:
+            raise OverflowError("Слишком большой размер запроса.")
+        if length == 0:
             return {}
         raw = self.rfile.read(length).decode("utf-8")
-        return json.loads(raw)
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            raise ValueError("Некорректный JSON в теле запроса.")
+
+    def add_security_headers(self, is_html=False):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header("X-Frame-Options", "DENY")
+        if is_html:
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data: blob:; connect-src 'self'; font-src 'self' data:; "
+                "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+            )
 
     def get_cookie_by_name(self, name):
         raw_cookie = self.headers.get("Cookie", "")
@@ -973,6 +1109,7 @@ class EtuPulseHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
+        self.add_security_headers(is_html=False)
         if extra_headers:
             for k, v in extra_headers:
                 self.send_header(k, v)
@@ -986,6 +1123,7 @@ class EtuPulseHandler(BaseHTTPRequestHandler):
         mime, _ = mimetypes.guess_type(str(file_path))
         if not mime:
             mime = "application/octet-stream"
+        is_html = mime == "text/html"
         if mime.startswith("text/") or mime in ("application/javascript", "application/json"):
             mime += "; charset=utf-8"
         data = file_path.read_bytes()
@@ -993,12 +1131,17 @@ class EtuPulseHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-cache")
+        self.add_security_headers(is_html=is_html)
         self.end_headers()
         self.wfile.write(data)
 
     def handle_error_response(self, err):
         if isinstance(err, PermissionError):
             self.send_json(401, {"error": str(err)})
+        elif isinstance(err, OverflowError):
+            self.send_json(413, {"error": str(err)})
+        elif isinstance(err, ValueError):
+            self.send_json(400, {"error": str(err)})
         else:
             self.send_json(502, {"error": str(err)})
 
@@ -1010,7 +1153,12 @@ class EtuPulseHandler(BaseHTTPRequestHandler):
         try:
             # --- Server Info ---
             if path == "/api/info":
-                self.send_json(200, {"ips": get_lan_ips(), "port": PORT})
+                self.send_json(200, {"ips": get_lan_ips(), "port": PORT, "version": get_local_app_version()})
+                return
+
+            if path == "/api/app/update":
+                force = (qs.get("refresh") or ["0"])[0] == "1"
+                self.send_json(200, check_app_update(force=force))
                 return
 
             # --- Public Schedule API ---
@@ -1288,14 +1436,16 @@ class EtuPulseHandler(BaseHTTPRequestHandler):
                         if guessed:
                             ctype = guessed
                     is_dl = (qs.get("download") or ["0"])[0] == "1"
-                    disp = "attachment" if is_dl else "inline"
+                    can_inline = (not is_dl) and (ctype.lower() in SAFE_INLINE_IMAGE_TYPES)
+                    disp = "inline" if can_inline else "attachment"
                     ascii_name = re.sub(r"[^A-Za-z0-9._-]", "_", fname) or "file"
                     utf8_name = urllib.parse.quote(fname, safe="")
                     self.send_response(200)
-                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Type", ctype if can_inline else "application/octet-stream" if ctype.lower() in ("text/html", "image/svg+xml", "application/xhtml+xml") else ctype)
                     self.send_header("Content-Length", str(len(data)))
                     self.send_header("Cache-Control", "private, max-age=300")
                     self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
                     self.send_header(
                         "Content-Disposition",
                         f'{disp}; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_name}',
@@ -1484,6 +1634,9 @@ class EtuPulseHandler(BaseHTTPRequestHandler):
                     raw = raw.split("=", 1)[1].strip()
                 if not raw:
                     self.send_json(400, {"error": "Вставьте значение cookie connect.digital-attendance."})
+                    return
+                if not is_valid_cookie_token(raw):
+                    self.send_json(400, {"error": "Некорректный формат cookie (уберите лишние символы и переносы строк)."})
                     return
                 data = attendance_request("GET", "/auth/current-user", cookie=raw)
                 if not data.get("user"):

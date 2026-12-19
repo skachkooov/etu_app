@@ -26,6 +26,7 @@ import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.time.Instant
 import java.time.LocalDate
 import java.util.concurrent.ConcurrentHashMap
@@ -47,6 +48,96 @@ class EtuBackend(
         private const val CACHE_TTL_MS = 300_000L
         private const val GROUP_STATS_TTL_MS = 60_000L
         private const val CANTEEN_TTL_MS = 1_800_000L
+        private const val RELEASES_LATEST_URL = "https://github.com/skachkooov/etu_app/releases/latest"
+        private const val RELEASES_BASE_URL = "https://github.com/skachkooov/etu_app/releases"
+        private const val UPDATE_TTL_MS = 6L * 60L * 60L * 1000L
+        private val COOKIE_TOKEN_REGEX = Regex("^[A-Za-z0-9._~:/+%=-]+$")
+        private val RELEASE_TAG_REGEX = Regex("/releases/tag/(v?\\d+\\.\\d+\\.\\d+(?:[-+.\\w]*)?)")
+    }
+
+    @Volatile
+    private var updateCache: Pair<Long, String>? = null
+
+    private fun isValidCookieToken(raw: String): Boolean =
+        raw.isNotEmpty() && raw.length <= 4096 && COOKIE_TOKEN_REGEX.matches(raw)
+
+    private fun isAllowedHttpsUrl(rawUrl: String?, expectedHost: String): Boolean {
+        if (rawUrl.isNullOrBlank() || rawUrl.any { it == '\r' || it == '\n' || it == '\u0000' }) return false
+        return runCatching {
+            val u = URI(rawUrl)
+            u.scheme.equals("https", true) &&
+                u.host?.equals(expectedHost, true) == true &&
+                (u.port == -1 || u.port == 443) &&
+                u.userInfo.isNullOrEmpty()
+        }.getOrDefault(false)
+    }
+
+    private fun sha256Hex(value: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(StandardCharsets.UTF_8))
+        return buildString(digest.size * 2) {
+            for (b in digest) {
+                append(String.format("%02x", b))
+            }
+        }
+    }
+
+    private fun parseVersionParts(raw: String): List<Int> =
+        Regex("\\d+").findAll(raw).mapNotNull { it.value.toIntOrNull() }.take(4).toList()
+
+    private fun isNewerVersion(latest: String, current: String): Boolean {
+        val lt = parseVersionParts(latest)
+        val ct = parseVersionParts(current)
+        if (lt.isEmpty() || ct.isEmpty()) return false
+        val maxLen = maxOf(lt.size, ct.size)
+        for (i in 0 until maxLen) {
+            val l = lt.getOrElse(i) { 0 }
+            val c = ct.getOrElse(i) { 0 }
+            if (l != c) return l > c
+        }
+        return false
+    }
+
+    private fun checkAppUpdate(force: Boolean): String {
+        val now = System.currentTimeMillis()
+        val cached = updateCache
+        if (!force && cached != null && (now - cached.first) < UPDATE_TTL_MS) {
+            return cached.second
+        }
+        val current = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty().trimStart('v', 'V')
+        }.getOrDefault("")
+        var latest = ""
+        var releaseUrl = "$RELEASES_BASE_URL/latest"
+        runCatching {
+            val res = httpCall(
+                method = "HEAD",
+                url = RELEASES_LATEST_URL,
+                headers = mapOf("User-Agent" to "EtuPulse-Android/1.0"),
+                followRedirects = false
+            )
+            val loc = res.location.orEmpty()
+            val m = RELEASE_TAG_REGEX.find(loc)
+            if (m != null) {
+                val tag = m.groupValues[1]
+                latest = tag.trimStart('v', 'V')
+                releaseUrl = "$RELEASES_BASE_URL/tag/$tag"
+            }
+        }
+        val hasUpdate = latest.isNotEmpty() && current.isNotEmpty() && isNewerVersion(latest, current)
+        val tagPart = if (latest.isNotEmpty()) "v$latest" else ""
+        val json = JSONObject().apply {
+            put("currentVersion", current)
+            put("latestVersion", latest.ifEmpty { current })
+            put("hasUpdate", hasUpdate)
+            put("releaseUrl", releaseUrl)
+            put("apkUrl", if (tagPart.isNotEmpty()) "$RELEASES_BASE_URL/download/$tagPart/EtuPulse.apk" else "")
+            put("ipaUrl", if (tagPart.isNotEmpty()) "$RELEASES_BASE_URL/download/$tagPart/EtuPulse.ipa" else "")
+            put("checkedAt", Instant.now().toString())
+        }.toString()
+        if (latest.isNotEmpty()) {
+            updateCache = now to json
+        }
+        return json
     }
 
     private val secureStore = SecureStore(context)
@@ -129,6 +220,11 @@ class EtuBackend(
                     200 to fetchCanteenMenu(force)
                 }
 
+                path == "/api/app/update" && m == "GET" -> {
+                    val force = uri.getQueryParameter("refresh") == "1"
+                    200 to checkAppUpdate(force)
+                }
+
                 path == "/api/auth/me" && m == "GET" -> {
                     val c = attCookie ?: return 401 to errJson("Не авторизован")
                     val raw = attendanceRequest("GET", "/auth/current-user", c)
@@ -165,6 +261,9 @@ class EtuBackend(
                     }
                     if (rawVal.isEmpty()) {
                         return 400 to errJson("Вставьте значение cookie connect.digital-attendance.")
+                    }
+                    if (!isValidCookieToken(rawVal)) {
+                        return 400 to errJson("Некорректный формат cookie (уберите лишние символы и переносы строк).")
                     }
                     val raw = attendanceRequest("GET", "/auth/current-user", rawVal)
                     val obj = JSONObject(raw)
@@ -680,7 +779,7 @@ class EtuBackend(
 
         if (!groupId.isNullOrEmpty()) {
             runCatching {
-                val cacheKey = "${cookie.hashCode()}:$groupId"
+                val cacheKey = "${sha256Hex(cookie)}:$groupId"
                 val now = System.currentTimeMillis()
                 val cached = groupStatsCache[cacheKey]
                 val rawStats = if (cached != null && now - cached.first < GROUP_STATS_TTL_MS) {
@@ -796,8 +895,12 @@ class EtuBackend(
             ?: throw RuntimeException("ETU ID не вернул ссылку перенаправления.")
 
         // 5. Deliver authorization code to digital.etu.ru
+        if (!isAllowedHttpsUrl(cbUrl, "digital.etu.ru")) {
+            throw RuntimeException("ETU ID вернул недопустимый адрес перенаправления.")
+        }
         var curUrl = cbUrl
         for (hop in 0 until 5) {
+            if (!isAllowedHttpsUrl(curUrl, "digital.etu.ru")) break
             val cbRes = httpCall(
                 method = "GET",
                 url = curUrl,
@@ -810,7 +913,7 @@ class EtuBackend(
             extractCookie(cbRes.setCookies, "connect.digital-attendance")?.let { attSessionCookie = it }
             if (cbRes.code in listOf(301, 302, 303, 307, 308) && cbRes.location != null) {
                 val next = URI(curUrl).resolve(cbRes.location).toString()
-                if (URI(next).host == "digital.etu.ru") {
+                if (isAllowedHttpsUrl(next, "digital.etu.ru")) {
                     curUrl = next
                     continue
                 }
@@ -885,9 +988,11 @@ class EtuBackend(
         val authLoc = initRes.location ?: return null
         val lkQuery = URI(authLoc).rawQuery.orEmpty()
         val cbUrl = resolveOAuthCallback(lkQuery, idCookies, idHeaders, csrfToken) ?: return null
+        if (!isAllowedHttpsUrl(cbUrl, "lk.etu.ru")) return null
 
         var cur = cbUrl
         for (hop in 0 until 6) {
+            if (!isAllowedHttpsUrl(cur, "lk.etu.ru")) break
             val res = httpCall(
                 method = "GET",
                 url = cur,
@@ -897,7 +1002,7 @@ class EtuBackend(
             )
             if (res.code in listOf(301, 302, 303, 307, 308) && res.location != null) {
                 val next = URI(cur).resolve(res.location).toString()
-                if (URI(next).host == "lk.etu.ru") {
+                if (isAllowedHttpsUrl(next, "lk.etu.ru")) {
                     cur = next
                     continue
                 }

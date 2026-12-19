@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import UIKit
 import UniformTypeIdentifiers
@@ -27,6 +28,10 @@ actor EtuNativeBackend {
     private let lkBase = "https://lk.etu.ru"
     private let canteenMainURL = "http://latte.tvstend.ru/reklama"
     private let canteenDrinksURL = "http://latte.tvstend.ru/china4"
+    private let releasesLatestURL = "https://github.com/skachkooov/etu_app/releases/latest"
+    private let releasesBaseURL = "https://github.com/skachkooov/etu_app/releases"
+    private var updateCache: (ts: Date, body: String)?
+    private let updateTTL: TimeInterval = 6 * 60 * 60
 
     private let attCookieKey = "etu_att_session"
     private let lkCookieKey = "etu_lk_session"
@@ -127,6 +132,11 @@ actor EtuNativeBackend {
                 return (200, await fetchCanteenMenu(force: force))
             }
 
+            if path == "/api/app/update" && m == "GET" {
+                let force = queryParam(comps, "refresh") == "1"
+                return (200, await checkAppUpdate(force: force))
+            }
+
             if path == "/api/auth/me" && m == "GET" {
                 guard let c = attCookie, !c.isEmpty else {
                     return (401, errJSON("Не авторизован"))
@@ -162,6 +172,9 @@ actor EtuNativeBackend {
                 }
                 if rawVal.isEmpty {
                     return (400, errJSON("Вставьте значение cookie connect.digital-attendance."))
+                }
+                if !isValidCookieToken(rawVal) {
+                    return (400, errJSON("Некорректный формат cookie (уберите лишние символы и переносы строк)."))
                 }
                 let raw = try await attendanceRequest(method: "GET", path: "/auth/current-user", cookie: rawVal)
                 let obj = parseDict(raw)
@@ -961,7 +974,7 @@ actor EtuNativeBackend {
         var hints: [Int: (teacher: Bool, access: Bool?)] = [:]
 
         if let groupId, !groupId.isEmpty {
-            let cacheKey = "\(cookie.hashValue):\(groupId)"
+            let cacheKey = "\(sha256Hex(cookie)):\(groupId)"
             let rawStats: String?
             if let entry = groupStatsCache[cacheKey], Date().timeIntervalSince(entry.ts) < groupStatsTTL {
                 rawStats = entry.body
@@ -1094,8 +1107,12 @@ actor EtuNativeBackend {
         }
 
         // 5. Deliver code to digital.etu.ru
+        guard isAllowedHttpsURL(cbUrl, expectedHost: "digital.etu.ru") else {
+            throw BackendError.upstream("ETU ID вернул недопустимый адрес перенаправления.")
+        }
         var curURL = cbUrl
         for _ in 0..<5 {
+            guard isAllowedHttpsURL(curURL, expectedHost: "digital.etu.ru") else { break }
             let cbRes = try await performHTTP(
                 session: noRedirectSession,
                 method: "GET",
@@ -1110,7 +1127,7 @@ actor EtuNativeBackend {
             }
             if (300..<400).contains(cbRes.status), let loc = cbRes.location,
                let base = URL(string: curURL), let next = URL(string: loc, relativeTo: base)?.absoluteURL,
-               next.host == "digital.etu.ru" {
+               isAllowedHttpsURL(next.absoluteString, expectedHost: "digital.etu.ru") {
                 curURL = next.absoluteString
                 continue
             }
@@ -1216,10 +1233,11 @@ actor EtuNativeBackend {
             idCookies: &idCookies,
             baseHeaders: baseHeaders,
             csrfToken: &csrfToken
-        ) else { return nil }
+        ), isAllowedHttpsURL(cbUrl, expectedHost: "lk.etu.ru") else { return nil }
 
         var curURL = cbUrl
         for _ in 0..<6 {
+            guard isAllowedHttpsURL(curURL, expectedHost: "lk.etu.ru") else { break }
             var hdrs = ["Accept": "text/html,application/json"]
             let cHdr = cookieHeader(lkCookies)
             if !cHdr.isEmpty { hdrs["Cookie"] = cHdr }
@@ -1232,7 +1250,7 @@ actor EtuNativeBackend {
             updateCookieJar(&lkCookies, from: res.cookies)
             if (300..<400).contains(res.status), let loc = res.location,
                let base = URL(string: curURL), let next = URL(string: loc, relativeTo: base)?.absoluteURL,
-               next.host == "lk.etu.ru" {
+               isAllowedHttpsURL(next.absoluteString, expectedHost: "lk.etu.ru") {
                 curURL = next.absoluteString
                 continue
             }
@@ -1856,6 +1874,85 @@ actor EtuNativeBackend {
         comps.fragment = nil
         if comps.path.isEmpty { comps.path = "/" }
         return comps.url?.absoluteString
+    }
+
+    private func isValidCookieToken(_ raw: String) -> Bool {
+        guard !raw.isEmpty, raw.count <= 4096 else { return false }
+        return raw.range(of: #"^[A-Za-z0-9._~:/+%=-]+$"#, options: .regularExpression) != nil
+    }
+
+    private func isAllowedHttpsURL(_ rawURL: String, expectedHost: String) -> Bool {
+        guard !rawURL.isEmpty,
+              !rawURL.contains("\r"), !rawURL.contains("\n"), !rawURL.contains("\0"),
+              let comps = URLComponents(string: rawURL) else { return false }
+        return comps.scheme?.lowercased() == "https"
+            && comps.host?.lowercased() == expectedHost.lowercased()
+            && (comps.port == nil || comps.port == 443)
+            && comps.user == nil
+            && comps.password == nil
+    }
+
+    private func sha256Hex(_ value: String) -> String {
+        let digest = SHA256.hash(data: Data(value.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func parseVersionParts(_ raw: String) -> [Int] {
+        guard let re = try? NSRegularExpression(pattern: #"\d+"#) else { return [] }
+        let ns = raw as NSString
+        return re.matches(in: raw, range: NSRange(location: 0, length: ns.length))
+            .prefix(4)
+            .compactMap { Int(ns.substring(with: $0.range)) }
+    }
+
+    private func isNewerVersion(_ latest: String, than current: String) -> Bool {
+        let lt = parseVersionParts(latest)
+        let ct = parseVersionParts(current)
+        guard !lt.isEmpty, !ct.isEmpty else { return false }
+        let maxLen = max(lt.count, ct.count)
+        for i in 0..<maxLen {
+            let l = i < lt.count ? lt[i] : 0
+            let c = i < ct.count ? ct[i] : 0
+            if l != c { return l > c }
+        }
+        return false
+    }
+
+    private func checkAppUpdate(force: Bool) async -> String {
+        if !force, let cached = updateCache, Date().timeIntervalSince(cached.ts) < updateTTL {
+            return cached.body
+        }
+        let current = ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "vV \t\r\n"))
+        var latest = ""
+        var releaseURL = "\(releasesBaseURL)/latest"
+        if let res = try? await performHTTP(
+            session: noRedirectSession,
+            method: "HEAD",
+            urlString: releasesLatestURL,
+            headers: ["User-Agent": "EtuPulse-iOS/1.0"]
+        ), let loc = res.location,
+           let range = loc.range(of: #"/releases/tag/(v?\d+\.\d+\.\d+(?:[-+.\w]*)?)"#, options: .regularExpression) {
+            let matched = String(loc[range]).replacingOccurrences(of: "/releases/tag/", with: "")
+            latest = matched.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+            releaseURL = "\(releasesBaseURL)/tag/\(matched)"
+        }
+        let hasUpdate = !latest.isEmpty && !current.isEmpty && isNewerVersion(latest, than: current)
+        let tagPart = latest.isEmpty ? "" : "v\(latest)"
+        let payload: [String: Any] = [
+            "currentVersion": current,
+            "latestVersion": latest.isEmpty ? current : latest,
+            "hasUpdate": hasUpdate,
+            "releaseUrl": releaseURL,
+            "apkUrl": tagPart.isEmpty ? "" : "\(releasesBaseURL)/download/\(tagPart)/EtuPulse.apk",
+            "ipaUrl": tagPart.isEmpty ? "" : "\(releasesBaseURL)/download/\(tagPart)/EtuPulse.ipa",
+            "checkedAt": ISO8601DateFormatter().string(from: Date())
+        ]
+        let body = stringify(payload)
+        if !latest.isEmpty {
+            updateCache = (Date(), body)
+        }
+        return body
     }
 
     private func sanitizeFilename(_ name: String, fallback: String = "file") -> String {
